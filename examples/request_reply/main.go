@@ -97,3 +97,4 @@ func main() {
 
 	fmt.Printf("Received reply: %s\n", string(reply.GetPayload()))
 }
+
