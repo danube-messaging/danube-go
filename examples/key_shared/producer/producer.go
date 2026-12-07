@@ -12,21 +12,20 @@ import (
 func main() {
 	log.SetFlags(log.LstdFlags | log.Lshortfile)
 
-	client, err := danube.NewClient().ServiceURL("127.0.0.1:6650").Build()
+	client, err := danube.NewClient().ServiceURL("http://127.0.0.1:6650").Build()
 	if err != nil {
 		log.Fatalf("failed to create client: %v", err)
 	}
+	defer client.Close()
 
 	ctx := context.Background()
 	topic := "/default/topic_key_shared"
 	producerName := "producer_key_shared"
 
-	reliableStrategy := danube.NewReliableDispatchStrategy()
-
 	producer, err := client.NewProducer().
 		WithName(producerName).
 		WithTopic(topic).
-		WithDispatchStrategy(reliableStrategy).
+		WithReliableDispatch().
 		Build()
 	if err != nil {
 		log.Fatalf("unable to initialize the producer: %v", err)
@@ -35,6 +34,7 @@ func main() {
 	if err := producer.Create(ctx); err != nil {
 		log.Fatalf("Failed to create producer: %v", err)
 	}
+	defer producer.Close()
 	log.Printf("The Producer %s was created", producerName)
 
 	// Send messages with different routing keys.

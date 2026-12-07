@@ -10,25 +10,22 @@ import (
 )
 
 func main() {
-	// Setup logging
 	log.SetFlags(log.LstdFlags | log.Lshortfile)
 
-	client, err := danube.NewClient().ServiceURL("127.0.0.1:6650").Build()
+	client, err := danube.NewClient().ServiceURL("http://127.0.0.1:6650").Build()
 	if err != nil {
 		log.Fatalf("failed to create client: %v", err)
 	}
+	defer client.Close()
 
 	ctx := context.Background()
 	topic := "/default/topic_reliable"
 	producerName := "producer_reliable"
 
-	// For reliable strategy (now configured at broker side)
-	reliableStrategy := danube.NewReliableDispatchStrategy()
-
 	producer, err := client.NewProducer().
 		WithName(producerName).
 		WithTopic(topic).
-		WithDispatchStrategy(reliableStrategy).
+		WithReliableDispatch().
 		Build()
 	if err != nil {
 		log.Fatalf("unable to initialize the producer: %v", err)
@@ -37,16 +34,13 @@ func main() {
 	if err := producer.Create(ctx); err != nil {
 		log.Fatalf("Failed to create producer: %v", err)
 	}
+	defer producer.Close()
 	log.Printf("The Producer %s was created", producerName)
 
 	for i := 0; i < 200; i++ {
-
 		payload := fmt.Sprintf("Hello Danube %d", i)
 
-		// Convert string to bytes
-		bytes_payload := []byte(payload)
-
-		messageID, err := producer.Send(ctx, bytes_payload, nil)
+		messageID, err := producer.Send(ctx, []byte(payload), nil)
 		if err != nil {
 			log.Fatalf("Failed to send message: %v", err)
 		}

@@ -126,6 +126,7 @@ Full working examples are available in the [`examples/`](https://github.com/danu
 - **[reliable_dispatch](examples/reliable_dispatch)** — at-least-once delivery with acks
 - **[multi_partitions](examples/multi_partitions)** — partitioned topic
 - **[key_shared](examples/key_shared)** — Key-Shared routing, filtering, and producer with routing keys
+- **[request_reply](examples/request_reply)** — correlation-based request-reply messaging
 
 ## Running the Broker
 

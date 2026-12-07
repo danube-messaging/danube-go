@@ -4,6 +4,9 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"os"
+	"os/signal"
+	"syscall"
 
 	"github.com/danube-messaging/danube-go"
 )
@@ -11,22 +14,24 @@ import (
 func main() {
 	log.SetFlags(log.LstdFlags | log.Lshortfile)
 
-	client, err := danube.NewClient().ServiceURL("127.0.0.1:6650").Build()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	client, err := danube.NewClient().ServiceURL("http://127.0.0.1:6650").Build()
 	if err != nil {
 		log.Fatalf("failed to create client: %v", err)
 	}
+	defer client.Close()
 
-	ctx := context.Background()
 	topic := "/default/topic_key_shared"
 	consumerName := "consumer_key_shared"
 	subscriptionName := "sub_key_shared"
-	subType := danube.KeyShared
 
 	consumer, err := client.NewConsumer().
 		WithConsumerName(consumerName).
 		WithTopic(topic).
 		WithSubscription(subscriptionName).
-		WithSubscriptionType(subType).
+		WithSubscriptionType(danube.KeyShared).
 		Build()
 	if err != nil {
 		log.Fatalf("Failed to initialize the consumer: %v", err)
@@ -35,6 +40,7 @@ func main() {
 	if err := consumer.Subscribe(ctx); err != nil {
 		log.Fatalf("Failed to subscribe: %v", err)
 	}
+	defer consumer.Close()
 	log.Printf("The Consumer %s was created", consumerName)
 
 	stream, err := consumer.Receive(ctx)
@@ -51,7 +57,7 @@ func main() {
 			msg.GetMsgId().GetTopicOffset(),
 		)
 
-		if _, err := consumer.Ack(ctx, msg); err != nil {
+		if _, err := consumer.Ack(context.Background(), msg); err != nil {
 			log.Fatalf("Failed to acknowledge message: %v", err)
 		}
 	}
