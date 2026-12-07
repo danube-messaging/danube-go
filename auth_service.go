@@ -11,7 +11,7 @@ const internalBrokerHeader = "x-danube-internal-broker"
 // authService handles JWT token insertion into gRPC request metadata.
 //
 // With JWT-first authentication, the client uses a pre-generated JWT token
-// (from `danube-admin security tokens create`) that is sent as
+// (from `danube auth token create`) that is sent as
 // `Authorization: Bearer <token>` on every gRPC request.
 type authService struct {
 	cnxManager *connectionManager

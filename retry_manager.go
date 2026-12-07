@@ -2,7 +2,7 @@ package danube
 
 import (
 	"context"
-	"math/rand"
+	"math/rand/v2"
 	"time"
 
 	"google.golang.org/grpc/codes"
@@ -66,15 +66,37 @@ func insertProxyHeader(ctx context.Context, brokerURL string, proxy bool) contex
 	return ctx
 }
 
+// calculateBackoff computes exponential backoff with 50-100% jitter, capped at maxBackoffMs.
 func (rm retryManager) calculateBackoff(attempt int) time.Duration {
-	linear := rm.baseBackoffMs * int64(attempt+1)
-	if linear > rm.maxBackoffMs {
-		linear = rm.maxBackoffMs
+	if attempt < 0 {
+		attempt = 0
 	}
-	min := linear / 2
-	if min <= 0 {
-		min = 1
+	shift := attempt
+	if shift > 16 {
+		shift = 16
 	}
-	jitter := rand.Int63n(linear-min+1) + min
+	exp := rm.baseBackoffMs * (1 << uint(shift))
+	if exp <= 0 || exp > rm.maxBackoffMs {
+		exp = rm.maxBackoffMs
+	}
+	minBackoff := exp / 2
+	if minBackoff <= 0 {
+		minBackoff = 1
+	}
+	jitter := rand.Int64N(exp-minBackoff+1) + minBackoff
 	return time.Duration(jitter) * time.Millisecond
+}
+
+func sleepWithContext(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
 }

@@ -3,8 +3,8 @@ package danube
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
-	"time"
 
 	"github.com/danube-messaging/danube-go/proto"
 )
@@ -44,7 +44,7 @@ func newProducer(
 		schemaRef:         schemaRef,
 		dispatch_strategy: dispatch_strategy,
 		producerName:      producerName,
-		partitions:        partitions, // 0 for non-partitioned
+		partitions:        partitions, // 0 for non-partitioned or auto-discovered
 		messageRouter:     nil,
 		producerOptions:   producerOptions,
 	}
@@ -52,120 +52,124 @@ func newProducer(
 
 // Create initializes the producer and registers it with the message brokers.
 //
-// Parameters:
-// - ctx: The context for managing request lifecycle and cancellation.
-//
-// Returns:
-// - error: An error if producer creation fails.
+// When WithPartitions was not specified (0), Create checks the broker for existing
+// partitions of the topic and attaches to all of them automatically.
 func (p *Producer) Create(ctx context.Context) error {
-
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
+	var topicProducers []*topicProducer
+
 	if p.partitions == 0 {
-		// Create a single TopicProducer for non-partitioned topic
-		topicProducer := newTopicProducer(
-			p.client,
-			p.topicName,
-			p.producerName,
-			p.schemaRef,
-			p.dispatch_strategy,
-			p.producerOptions,
-		)
-
-		_, err := topicProducer.create(ctx)
-		if err != nil {
-			return err
-		}
-
-		p.producers = append(p.producers, &topicProducer)
-
-	} else {
-		if p.messageRouter == nil {
-			p.messageRouter = newMessageRouter(p.partitions)
-		}
-
-		producers := make([]*topicProducer, p.partitions)
-		errChan := make(chan error, p.partitions)
-		doneChan := make(chan struct{}, p.partitions)
-
-		for partitionID := int32(0); partitionID < p.partitions; partitionID++ {
-			go func(partitionID int32) {
-				defer func() { doneChan <- struct{}{} }()
-
-				// Generate the topic string with partition ID
-				topicName := fmt.Sprintf("%s-part-%d", p.topicName, partitionID)
-
-				// Generate the producer name with partition ID
-				producerName := fmt.Sprintf("%s-%d", p.producerName, partitionID)
-
-				// Create a new TopicProducer instance
-				topicProducer := newTopicProducer(
+		discovered, _ := p.client.lookupService.topicPartitions(ctx, p.client.URI, p.topicName)
+		if len(discovered) > 1 || (len(discovered) == 1 && strings.Contains(discovered[0], "-part-")) {
+			count := int32(len(discovered))
+			p.partitions = count
+			if p.messageRouter == nil {
+				p.messageRouter = newMessageRouter(count)
+			}
+			for i, topic := range discovered {
+				tp := newTopicProducer(
 					p.client,
-					topicName,
-					producerName,
+					topic,
+					fmt.Sprintf("%s-%d", p.producerName, i),
 					p.schemaRef,
 					p.dispatch_strategy,
 					p.producerOptions,
 				)
-
-				// Create the topic producer
-				_, err := topicProducer.create(ctx)
-				if err != nil {
-					errChan <- err
-					return
-				}
-
-				producers[partitionID] = &topicProducer
-			}(partitionID)
-		}
-
-		// Wait for all goroutines to finish and check for errors
-		for i := int32(0); i < p.partitions; i++ {
-			select {
-			case err := <-errChan:
-				// If any error occurs, return immediately
-				return err
-			case <-doneChan:
-				// Process completion
+				topicProducers = append(topicProducers, &tp)
 			}
+		} else {
+			tp := newTopicProducer(
+				p.client,
+				p.topicName,
+				p.producerName,
+				p.schemaRef,
+				p.dispatch_strategy,
+				p.producerOptions,
+			)
+			topicProducers = []*topicProducer{&tp}
 		}
-
-		p.producers = producers
+	} else {
+		if p.messageRouter == nil {
+			p.messageRouter = newMessageRouter(p.partitions)
+		}
+		topicProducers = make([]*topicProducer, p.partitions)
+		for partitionID := int32(0); partitionID < p.partitions; partitionID++ {
+			topicName := fmt.Sprintf("%s-part-%d", p.topicName, partitionID)
+			producerName := fmt.Sprintf("%s-%d", p.producerName, partitionID)
+			tp := newTopicProducer(
+				p.client,
+				topicName,
+				producerName,
+				p.schemaRef,
+				p.dispatch_strategy,
+				p.producerOptions,
+			)
+			topicProducers[partitionID] = &tp
+		}
 	}
 
+	var wg sync.WaitGroup
+	var errOnce sync.Once
+	var firstErr error
+
+	for _, tp := range topicProducers {
+		tp := tp
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, err := tp.create(ctx); err != nil {
+				errOnce.Do(func() {
+					firstErr = err
+				})
+			}
+		}()
+	}
+
+	wg.Wait()
+
+	if firstErr != nil {
+		for _, tp := range topicProducers {
+			tp.stop()
+		}
+		return firstErr
+	}
+
+	p.producers = topicProducers
 	return nil
 }
 
 // Send sends a message to the topic associated with this producer.
-//
-// It constructs a message request and sends it to the broker. The method handles
-// payload and error reporting. It assumes that the producer has been successfully
-// created and is ready to send messages.
-//
-// Parameters:
-// - ctx: The context for managing request lifecycle and cancellation.
-// - data: The message payload to be sent.
-// - attributes: user-defined properties or attributes associated with the message
-//
-// Returns:
-// - uint64: The sequence ID of the sent message if successful.
-// - error: An error if message sending fail
 func (p *Producer) Send(ctx context.Context, data []byte, attributes map[string]string) (uint64, error) {
+	return p.sendInternal(ctx, data, attributes, nil)
+}
+
+// SendWithKey sends a message with a routing key for Key-Shared subscriptions.
+func (p *Producer) SendWithKey(ctx context.Context, data []byte, attributes map[string]string, routingKey string) (uint64, error) {
+	return p.sendInternal(ctx, data, attributes, &routingKey)
+}
+
+func (p *Producer) sendInternal(ctx context.Context, data []byte, attributes map[string]string, routingKey *string) (uint64, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	partitionID := p.selectPartition()
+	var partitionID int32
+	if routingKey != nil {
+		partitionID = p.selectPartitionForKey(*routingKey)
+	} else {
+		partitionID = p.selectPartition()
+	}
 
-	if partitionID >= int32(len(p.producers)) {
-		return 0, fmt.Errorf("partition ID out of range")
+	if partitionID < 0 || partitionID >= int32(len(p.producers)) {
+		return 0, fmt.Errorf("partition ID %d out of range (producers=%d)", partitionID, len(p.producers))
 	}
 
 	retryManager := newRetryManager(p.producerOptions.MaxRetries, p.producerOptions.BaseBackoffMs, p.producerOptions.MaxBackoffMs)
 	attempts := 0
 
 	for {
-		requestID, err := p.producers[partitionID].send(ctx, data, attributes, nil)
+		requestID, err := p.producers[partitionID].send(ctx, data, attributes, routingKey)
 		if err == nil {
 			return requestID, nil
 		}
@@ -188,11 +192,22 @@ func (p *Producer) Send(ctx context.Context, data []byte, attributes map[string]
 				continue
 			}
 			backoff := retryManager.calculateBackoff(attempts - 1)
-			time.Sleep(backoff)
+			if sleepErr := sleepWithContext(ctx, backoff); sleepErr != nil {
+				return 0, sleepErr
+			}
 			continue
 		}
 
 		return 0, err
+	}
+}
+
+// Close stops background health-check tasks for all partition producers.
+func (p *Producer) Close() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, tp := range p.producers {
+		tp.stop()
 	}
 }
 
@@ -203,77 +218,11 @@ func (p *Producer) selectPartition() int32 {
 	return 0
 }
 
-// selectPartitionForKey selects a partition by hashing the routing key.
-// Ensures all messages with the same key go to the same partition.
-// For non-partitioned topics, returns 0.
 func (p *Producer) selectPartitionForKey(routingKey string) int32 {
 	if p.partitions > 0 && p.messageRouter != nil {
 		return p.messageRouter.keyRoute(routingKey)
 	}
 	return 0
-}
-
-// SendWithKey sends a message with a routing key for Key-Shared subscriptions.
-//
-// For partitioned topics: hashes the routing key to a specific partition,
-// ensuring all messages with the same key go to the same partition's WAL.
-// For non-partitioned topics: simply tags the routing key on the message.
-//
-// All messages with the same routing key are guaranteed to be delivered
-// to the same consumer, in order, within a Key-Shared subscription.
-//
-// Parameters:
-// - ctx: The context for managing request lifecycle and cancellation.
-// - data: The message payload to be sent.
-// - attributes: user-defined properties or attributes associated with the message
-// - routingKey: the routing key for Key-Shared dispatch
-//
-// Returns:
-// - uint64: The sequence ID of the sent message if successful.
-// - error: An error if message sending fails.
-func (p *Producer) SendWithKey(ctx context.Context, data []byte, attributes map[string]string, routingKey string) (uint64, error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-
-	partitionID := p.selectPartitionForKey(routingKey)
-
-	if partitionID >= int32(len(p.producers)) {
-		return 0, fmt.Errorf("partition ID out of range")
-	}
-
-	retryManager := newRetryManager(p.producerOptions.MaxRetries, p.producerOptions.BaseBackoffMs, p.producerOptions.MaxBackoffMs)
-	attempts := 0
-
-	for {
-		requestID, err := p.producers[partitionID].send(ctx, data, attributes, &routingKey)
-		if err == nil {
-			return requestID, nil
-		}
-
-		if isUnrecoverable(err) {
-			if err := p.recreateProducer(ctx, partitionID); err != nil {
-				return 0, err
-			}
-			attempts = 0
-			continue
-		}
-
-		if retryManager.isRetryable(err) {
-			attempts++
-			if attempts > retryManager.maxRetriesValue() {
-				if err := p.lookupAndRecreate(ctx, partitionID, err); err != nil {
-					return 0, err
-				}
-				attempts = 0
-				continue
-			}
-			backoff := retryManager.calculateBackoff(attempts - 1)
-			time.Sleep(backoff)
-			continue
-		}
-
-		return 0, err
-	}
 }
 
 func (p *Producer) recreateProducer(ctx context.Context, partitionID int32) error {

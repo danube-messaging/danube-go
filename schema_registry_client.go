@@ -192,6 +192,19 @@ func (c *SchemaRegistryClient) GetTopicSchemaConfig(ctx context.Context, topicNa
 	return resp, nil
 }
 
+// ListSubjects lists all registered schema subjects in the registry.
+func (c *SchemaRegistryClient) ListSubjects(ctx context.Context) ([]*proto.SubjectSummary, error) {
+	ctxWithAuth, client, err := c.prepare(ctx, c.uri)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := client.ListSubjects(ctxWithAuth, &proto.ListSubjectsRequest{})
+	if err != nil {
+		return nil, err
+	}
+	return resp.GetSubjects(), nil
+}
+
 // SchemaRegistrationBuilder provides a fluent API for schema registration.
 type SchemaRegistrationBuilder struct {
 	client      *SchemaRegistryClient

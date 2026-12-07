@@ -90,7 +90,7 @@ func (ls *lookupService) topicPartitions(ctx context.Context, addr string, topic
 }
 
 // handleLookup processes the lookup request and returns the broker address with connect/broker URLs and proxy flag.
-func (ls *lookupService) handleLookup(ctx context.Context, addr string, topic string) (*brokerAddress, error) {
+func (ls *lookupService) handleLookup(ctx context.Context, addr string, topic string) (*BrokerAddress, error) {
 	lookupResult, err := ls.lookupTopic(ctx, addr, topic)
 	if err != nil {
 		return nil, err
@@ -98,7 +98,7 @@ func (ls *lookupService) handleLookup(ctx context.Context, addr string, topic st
 
 	switch lookupResult.ResponseType {
 	case proto.TopicLookupResponse_Redirect, proto.TopicLookupResponse_Connect:
-		return &brokerAddress{
+		return &BrokerAddress{
 			ConnectURL: lookupResult.ConnectURL,
 			BrokerURL:  lookupResult.BrokerURL,
 			Proxy:      lookupResult.Proxy,

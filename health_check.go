@@ -8,6 +8,9 @@ import (
 	"github.com/danube-messaging/danube-go/proto"
 )
 
+const healthCheckInterval = 5 * time.Second
+const healthCheckCallTimeout = 5 * time.Second
+
 type healthCheckService struct {
 	cnxManager  *connectionManager
 	authService *authService
@@ -22,56 +25,72 @@ func newHealthCheckService(cnxManager *connectionManager, authService *authServi
 	}
 }
 
-func (hcs *healthCheckService) StartHealthCheck(
-	ctx context.Context,
+// startHealthCheck launches a background health-check loop for a producer or consumer
+// registration and returns a cancel function to stop it when the registration is
+// replaced or closed.
+func (hcs *healthCheckService) startHealthCheck(
 	connectURL string,
 	brokerAddr string,
 	proxy bool,
-	clientType int32,
+	clientType proto.HealthCheckRequest_ClientType,
 	clientID uint64,
 	stopSignal *atomic.Bool,
-) error {
+) (context.CancelFunc, error) {
 	conn, err := hcs.cnxManager.getConnection(brokerAddr, connectURL)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
-	connectURLCopy := connectURL
-	brokerAddrCopy := brokerAddr
-	proxyCopy := proxy
-
+	hcCtx, cancel := context.WithCancel(context.Background())
 	client := proto.NewHealthCheckClient(conn.grpcConn)
+
 	go func() {
 		for {
-			err := healthCheck(ctx, client, hcs.requestID.Add(1), clientType, clientID, stopSignal, connectURLCopy, brokerAddrCopy, proxyCopy, hcs.authService)
-			if err != nil {
+			if hcCtx.Err() != nil || stopSignal.Load() {
 				return
 			}
-			time.Sleep(5 * time.Second)
+
+			// Transient RPC errors must not kill the health-check loop; the broker
+			// answers ClientStatus_CLOSE once it no longer tracks this client ID.
+			_ = hcs.pingOnce(hcCtx, client, clientType, clientID, stopSignal, connectURL, brokerAddr, proxy)
+
+			if hcCtx.Err() != nil || stopSignal.Load() {
+				return
+			}
+
+			timer := time.NewTimer(healthCheckInterval)
+			select {
+			case <-hcCtx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
 		}
 	}()
-	return nil
+
+	return cancel, nil
 }
 
-func healthCheck(
-	ctx context.Context,
+func (hcs *healthCheckService) pingOnce(
+	parentCtx context.Context,
 	client proto.HealthCheckClient,
-	requestID uint64,
-	clientType int32,
+	clientType proto.HealthCheckRequest_ClientType,
 	clientID uint64,
 	stopSignal *atomic.Bool,
 	connectURL string,
 	brokerAddr string,
 	proxy bool,
-	authService *authService,
 ) error {
+	callCtx, cancel := context.WithTimeout(parentCtx, healthCheckCallTimeout)
+	defer cancel()
+
 	healthRequest := &proto.HealthCheckRequest{
-		RequestId: requestID,
-		Client:    proto.HealthCheckRequest_ClientType(clientType),
+		RequestId: hcs.requestID.Add(1),
+		Client:    clientType,
 		Id:        clientID,
 	}
 
-	ctxWithAuth, err := authService.attachTokenIfNeeded(ctx, connectURL)
+	ctxWithAuth, err := hcs.authService.attachTokenIfNeeded(callCtx, connectURL)
 	if err != nil {
 		return err
 	}
@@ -84,7 +103,6 @@ func healthCheck(
 
 	if response.GetStatus() == proto.HealthCheckResponse_CLOSE {
 		stopSignal.Store(true)
-		return nil
 	}
 	return nil
 }

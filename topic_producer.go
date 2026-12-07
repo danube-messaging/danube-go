@@ -3,6 +3,7 @@ package danube
 import (
 	"context"
 	"fmt"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -11,9 +12,8 @@ import (
 	"google.golang.org/grpc/status"
 )
 
-// Producer represents a message producer that is responsible for sending
-// messages to a specific topic on a message broker. It handles producer
-// creation, message sending, and maintains the producer's state.
+// topicProducer represents a message producer that is responsible for sending
+// messages to a specific topic or partition on a message broker.
 type topicProducer struct {
 	client            *DanubeClient
 	topic             string                      // name of the topic to which the producer sends messages.
@@ -27,9 +27,11 @@ type topicProducer struct {
 	producerOptions   ProducerOptions             // Options that configure the behavior of the producer.
 	streamClient      proto.ProducerServiceClient // gRPC client used for communication with the message broker.
 	stopSignal        *atomic.Bool                // An atomic boolean signal used to indicate if the producer should stop.
-	brokerAddr        string                      // the internal broker identity address
-	connectURL        string                      // the client-facing connect address (may be proxy)
-	proxy             bool                        // whether connection goes through a proxy
+	hcMu              sync.Mutex
+	healthCheckCancel context.CancelFunc
+	brokerAddr        string // the internal broker identity address
+	connectURL        string // the client-facing connect address (may be proxy)
+	proxy             bool   // whether connection goes through a proxy
 	retryManager      retryManager
 }
 
@@ -61,22 +63,33 @@ func newTopicProducer(
 	}
 }
 
+func (p *topicProducer) stop() {
+	p.stopSignal.Store(true)
+	p.cancelHealthCheck()
+}
+
+func (p *topicProducer) cancelHealthCheck() {
+	p.hcMu.Lock()
+	cancel := p.healthCheckCancel
+	p.healthCheckCancel = nil
+	p.hcMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (p *topicProducer) setHealthCheckCancel(cancel context.CancelFunc) {
+	p.hcMu.Lock()
+	prev := p.healthCheckCancel
+	p.healthCheckCancel = cancel
+	p.hcMu.Unlock()
+	if prev != nil {
+		prev()
+	}
+}
+
 // create initializes the producer and registers it with the message broker.
-//
-// This method connects to the broker, sets up the producer with the provided schema,
-// and starts a health check service. It handles retries in case of failures and
-// updates the producerID upon successful creation.
-//
-// Parameters:
-// - ctx: The context for managing request lifecycle and cancellation.
-//
-// Returns:
-// - uint64: The unique ID of the created producer if successful.
-// - error: An error if producer creation fails.
 func (p *topicProducer) create(ctx context.Context) (uint64, error) {
-	// Perform an initial topic lookup to discover the owning broker.
-	// This sets brokerAddr, connectURL, and proxy flag so that
-	// proxy routing headers are present from the very first RPC.
 	p.lookupNewBroker(ctx)
 
 	attempts := 0
@@ -98,11 +111,15 @@ func (p *topicProducer) create(ctx context.Context) (uint64, error) {
 
 		p.lookupNewBroker(ctx)
 		backoff := p.retryManager.calculateBackoff(attempts - 1)
-		time.Sleep(backoff)
+		if sleepErr := sleepWithContext(ctx, backoff); sleepErr != nil {
+			return 0, sleepErr
+		}
 	}
 }
 
 func (p *topicProducer) tryCreate(ctx context.Context) (uint64, error) {
+	p.cancelHealthCheck()
+
 	if err := p.connect(); err != nil {
 		return 0, err
 	}
@@ -129,15 +146,22 @@ func (p *topicProducer) tryCreate(ctx context.Context) (uint64, error) {
 	resp, err := p.streamClient.CreateProducer(ctxWithProxy, req)
 	if err != nil {
 		if status.Code(err) == codes.AlreadyExists {
-			return 0, fmt.Errorf("producer already exists: %v", err)
+			return 0, fmt.Errorf("producer already exists: %w", err)
 		}
 		return 0, err
 	}
 
 	p.producerID = resp.ProducerId
 
-	if err := p.client.healthCheckService.StartHealthCheck(ctx, p.connectURL, p.brokerAddr, p.proxy, 0, p.producerID, p.stopSignal); err != nil {
-		return 0, err
+	if cancel, err := p.client.healthCheckService.startHealthCheck(
+		p.connectURL,
+		p.brokerAddr,
+		p.proxy,
+		proto.HealthCheckRequest_Producer,
+		p.producerID,
+		p.stopSignal,
+	); err == nil {
+		p.setHealthCheckCancel(cancel)
 	}
 
 	if p.schemaRef != nil {
@@ -161,19 +185,6 @@ func (p *topicProducer) lookupNewBroker(ctx context.Context) {
 }
 
 // send sends a message to the topic associated with this producer.
-//
-// It constructs a message request and sends it to the broker. The method handles
-// payload and error reporting. It assumes that the producer has been successfully
-// created and is ready to send messages.
-//
-// Parameters:
-// - ctx: The context for managing request lifecycle and cancellation.
-// - data: The message payload to be sent.
-// - attributes: user-defined properties or attributes associated with the message
-//
-// Returns:
-// - uint64: The sequence ID of the sent message if successful.
-// - error: An error if message sending fail
 func (p *topicProducer) send(ctx context.Context, data []byte, attributes map[string]string, routingKey *string) (uint64, error) {
 	if p.streamClient == nil {
 		return 0, unrecoverableError("Send: producer is not connected")

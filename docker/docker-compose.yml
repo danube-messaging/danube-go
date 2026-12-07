@@ -1,36 +1,28 @@
-# Danube single-broker setup for integration testing
+# Danube single-broker setup for integration testing (Danube v0.19+)
 # Usage: docker compose up -d && go test ./integration_tests/ -v -count=1
 
 services:
   broker:
     container_name: "danube-test-broker"
-    image: ghcr.io/danube-messaging/danube-broker:latest
+    image: ghcr.io/danube-messaging/danube:latest
     restart: on-failure
     environment:
       - RUST_LOG=danube_broker=info,danube_core=info,openraft=warn
     volumes:
-      - ./danube_broker.yml:/etc/danube_broker.yml:ro
       - broker_data:/danube-data
     networks:
       - danube_test_net
     ports:
       - "6650:6650"
-      - "50051:50051"
       - "9040:9040"
     command:
       [
-        "--config-file",
-        "/etc/danube_broker.yml",
-        "--broker-addr",
-        "0.0.0.0:6650",
-        "--admin-addr",
-        "0.0.0.0:50051",
-        "--raft-addr",
-        "0.0.0.0:7650",
-        "--advertised-addr",
-        "127.0.0.1:6650",
-        "--prom-exporter",
-        "0.0.0.0:9040",
+        "up", "cluster",
+        "--single-node",
+        "--data-dir", "/danube-data",
+        "--listen", "0.0.0.0:6650",
+        "--advertised-addr", "127.0.0.1:6650",
+        "--metrics-listen", "0.0.0.0:9040",
       ]
     healthcheck:
       test: ["CMD-SHELL", "bash -c 'echo > /dev/tcp/127.0.0.1/6650'"]

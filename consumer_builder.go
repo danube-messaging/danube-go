@@ -13,10 +13,14 @@ type ConsumerBuilder struct {
 	subscriptionType *SubType
 	consumerOptions  ConsumerOptions
 	keyFilters       []string
+	initialPosition  InitialPosition
 }
 
 func newConsumerBuilder(client *DanubeClient) *ConsumerBuilder {
-	return &ConsumerBuilder{client: client}
+	return &ConsumerBuilder{
+		client:          client,
+		initialPosition: InitialPositionLatest,
+	}
 }
 
 // WithTopic sets the topic name for the consumer. This is a required field.
@@ -49,7 +53,7 @@ func (b *ConsumerBuilder) WithSubscription(subscription string) *ConsumerBuilder
 // WithSubscriptionType sets the type of subscription for the consumer. This field is optional.
 //
 // Parameters:
-// - subType: The type of subscription (e.g., EXCLUSIVE, SHARED, FAILOVER).
+// - subType: The type of subscription (e.g., EXCLUSIVE, SHARED, FAILOVER, KEY_SHARED).
 func (b *ConsumerBuilder) WithSubscriptionType(subType SubType) *ConsumerBuilder {
 	b.subscriptionType = &subType
 	return b
@@ -74,6 +78,16 @@ func (b *ConsumerBuilder) WithKeyFilters(patterns []string) *ConsumerBuilder {
 	return b
 }
 
+// WithInitialPosition sets where the subscription starts reading if this consumer creates it.
+// Defaults to InitialPositionLatest.
+//
+// The position is used only when the subscription does not exist yet. InitialPositionEarliest
+// reads the oldest message the topic still retains (reliable topics only).
+func (b *ConsumerBuilder) WithInitialPosition(position InitialPosition) *ConsumerBuilder {
+	b.initialPosition = position
+	return b
+}
+
 // Build creates a new Consumer instance using the settings configured in the ConsumerBuilder.
 // It performs validation to ensure that all required fields are set before creating the consumer.
 //
@@ -84,7 +98,16 @@ func (b *ConsumerBuilder) Build() (*Consumer, error) {
 	if b.topic == "" || b.consumerName == "" || b.subscription == "" {
 		return nil, errors.New("missing required fields")
 	}
-	return newConsumer(b.client, b.topic, b.consumerName, b.subscription, b.subscriptionType, b.consumerOptions, b.keyFilters), nil
+	return newConsumer(
+		b.client,
+		b.topic,
+		b.consumerName,
+		b.subscription,
+		b.subscriptionType,
+		b.consumerOptions,
+		b.keyFilters,
+		b.initialPosition,
+	), nil
 }
 
 // ConsumerOptions configures retry behavior for consumers.

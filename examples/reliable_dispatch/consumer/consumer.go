@@ -4,30 +4,35 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"os"
+	"os/signal"
+	"syscall"
 
 	"github.com/danube-messaging/danube-go"
 )
 
 func main() {
-	// Setup logging
 	log.SetFlags(log.LstdFlags | log.Lshortfile)
 
-	client, err := danube.NewClient().ServiceURL("127.0.0.1:6650").Build()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	client, err := danube.NewClient().ServiceURL("http://127.0.0.1:6650").Build()
 	if err != nil {
 		log.Fatalf("failed to create client: %v", err)
 	}
+	defer client.Close()
 
-	ctx := context.Background()
 	topic := "/default/topic_reliable"
 	consumerName := "consumer_reliable"
 	subscriptionName := "subscription_reliable"
-	subType := danube.Exclusive
 
 	consumer, err := client.NewConsumer().
 		WithConsumerName(consumerName).
 		WithTopic(topic).
 		WithSubscription(subscriptionName).
-		WithSubscriptionType(subType).
+		WithSubscriptionType(danube.Exclusive).
+		WithInitialPosition(danube.InitialPositionEarliest).
 		Build()
 	if err != nil {
 		log.Fatalf("Failed to initialize the consumer: %v", err)
@@ -36,20 +41,24 @@ func main() {
 	if err := consumer.Subscribe(ctx); err != nil {
 		log.Fatalf("Failed to subscribe: %v", err)
 	}
+	defer consumer.Close()
 	log.Printf("The Consumer %s was created", consumerName)
 
-	// Receiving messages
 	stream, err := consumer.Receive(ctx)
 	if err != nil {
 		log.Fatalf("Failed to receive messages: %v", err)
 	}
 
 	for msg := range stream {
-		fmt.Printf("Received message: %s, topic: %s, offset: %d\n", string(msg.GetPayload()), msg.GetMsgId().GetTopicName(), msg.GetMsgId().GetTopicOffset())
+		fmt.Printf("Received message: %s, topic: %s, offset: %d, delivery: %d\n",
+			string(msg.GetPayload()),
+			msg.GetMsgId().GetTopicName(),
+			msg.GetMsgId().GetTopicOffset(),
+			msg.GetDeliveryCount(),
+		)
 
-		if _, err := consumer.Ack(ctx, msg); err != nil {
+		if _, err := consumer.Ack(context.Background(), msg); err != nil {
 			log.Fatalf("Failed to acknowledge message: %v", err)
 		}
-
 	}
 }

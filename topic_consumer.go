@@ -3,6 +3,7 @@ package danube
 import (
 	"context"
 	"fmt"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -14,21 +15,24 @@ import (
 // topicConsumer represents a message consumer that subscribes to a topic or topic partition and receives messages.
 // It handles communication with the message broker and manages the consumer's state.
 type topicConsumer struct {
-	client           *DanubeClient
-	topicName        string                      // the name of the topic that the consumer subscribes to
-	consumerName     string                      // the name assigned to the consumer instance
-	consumerID       uint64                      // the unique identifier of the consumer assigned by the broker after subscription
-	subscription     string                      // the name of the subscription for the consumer
-	subscriptionType SubType                     // the type of subscription (e.g., EXCLUSIVE, SHARED, FAILOVER, KEY_SHARED)
-	keyFilters       []string                    // key filter patterns for KeyShared subscriptions
-	consumerOptions  ConsumerOptions             // configuration options for the consumer
-	requestID        atomic.Uint64               // atomic counter for generating unique request IDs
-	streamClient     proto.ConsumerServiceClient // the gRPC client used to communicate with the consumer service
-	stopSignal       *atomic.Bool                // atomic boolean flag to indicate if the consumer should be stopped
-	brokerAddr       string                      // the internal broker identity address
-	connectURL       string                      // the client-facing connect address (may be proxy)
-	proxy            bool                        // whether connection goes through a proxy
-	retryManager     retryManager
+	client            *DanubeClient
+	topicName         string                      // the name of the topic that the consumer subscribes to
+	consumerName      string                      // the name assigned to the consumer instance
+	consumerID        uint64                      // the unique identifier of the consumer assigned by the broker after subscription
+	subscription      string                      // the name of the subscription for the consumer
+	subscriptionType  SubType                     // the type of subscription (e.g., EXCLUSIVE, SHARED, FAILOVER, KEY_SHARED)
+	keyFilters        []string                    // key filter patterns for KeyShared subscriptions
+	initialPosition   InitialPosition             // where a new subscription starts reading
+	consumerOptions   ConsumerOptions             // configuration options for the consumer
+	requestID         atomic.Uint64               // atomic counter for generating unique request IDs
+	streamClient      proto.ConsumerServiceClient // the gRPC client used to communicate with the consumer service
+	stopSignal        *atomic.Bool                // atomic boolean flag to indicate if the consumer should be stopped
+	hcMu              sync.Mutex
+	healthCheckCancel context.CancelFunc // cancels the active health-check loop
+	brokerAddr        string             // the internal broker identity address
+	connectURL        string             // the client-facing connect address (may be proxy)
+	proxy             bool               // whether connection goes through a proxy
+	retryManager      retryManager
 }
 
 func newTopicConsumer(
@@ -36,6 +40,7 @@ func newTopicConsumer(
 	topicName, consumerName, subscription string,
 	subType *SubType,
 	keyFilters []string,
+	initialPosition InitialPosition,
 	options ConsumerOptions,
 ) topicConsumer {
 	var subscriptionType SubType
@@ -54,6 +59,7 @@ func newTopicConsumer(
 		subscription:     subscription,
 		subscriptionType: subscriptionType,
 		keyFilters:       keyFilters,
+		initialPosition:  initialPosition,
 		consumerOptions:  options,
 		stopSignal:       &atomic.Bool{},
 		brokerAddr:       client.URI,
@@ -66,17 +72,58 @@ func newTopicConsumer(
 // stop signals this consumer to stop background activities.
 func (c *topicConsumer) stop() {
 	c.stopSignal.Store(true)
+	c.cancelHealthCheck()
+}
+
+func (c *topicConsumer) cancelHealthCheck() {
+	c.hcMu.Lock()
+	cancel := c.healthCheckCancel
+	c.healthCheckCancel = nil
+	c.hcMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (c *topicConsumer) setHealthCheckCancel(cancel context.CancelFunc) {
+	c.hcMu.Lock()
+	prev := c.healthCheckCancel
+	c.healthCheckCancel = cancel
+	c.hcMu.Unlock()
+	if prev != nil {
+		prev()
+	}
+}
+
+// closeOnBroker tells the broker this consumer is closed so standby or new
+// exclusive consumers can take over right away. Best effort, bounded by timeout.
+func (c *topicConsumer) closeOnBroker(timeout time.Duration) {
+	if c.streamClient == nil || c.consumerID == 0 {
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
+	ctxWithAuth, err := c.client.authService.attachTokenIfNeeded(ctx, c.connectURL)
+	if err != nil {
+		return
+	}
+	ctxWithProxy := insertProxyHeader(ctxWithAuth, c.brokerAddr, c.proxy)
+
+	req := &proto.CloseConsumerRequest{
+		RequestId:  c.requestID.Add(1),
+		ConsumerId: c.consumerID,
+	}
+
+	_, err = c.streamClient.CloseConsumer(ctxWithProxy, req)
+	if err != nil && status.Code(err) == codes.Unimplemented {
+		// Older broker without CloseConsumer RPC; it will expire the consumer on its own.
+	}
+	c.streamClient = nil
 }
 
 // subscribe initializes the subscription to the topic and starts the health check service.
-// It establishes a gRPC connection with the broker and requests to subscribe to the topic.
-//
-// Parameters:
-// - ctx: The context for managing the subscription lifecycle.
-//
-// Returns:
-// - uint64: The unique identifier assigned to the consumer by the broker.
-// - error: An error if the subscription fails or if initialization encounters issues.
 func (c *topicConsumer) subscribe(ctx context.Context) (uint64, error) {
 	// Perform an initial topic lookup to discover the owning broker.
 	// This sets brokerAddr, connectURL, and proxy flag so that
@@ -102,11 +149,16 @@ func (c *topicConsumer) subscribe(ctx context.Context) (uint64, error) {
 
 		c.lookupNewBroker(ctx)
 		backoff := c.retryManager.calculateBackoff(attempts - 1)
-		time.Sleep(backoff)
+		if sleepErr := sleepWithContext(ctx, backoff); sleepErr != nil {
+			return 0, sleepErr
+		}
 	}
 }
 
 func (c *topicConsumer) trySubscribe(ctx context.Context) (uint64, error) {
+	// Stop the previous registration's health checks before registering again.
+	c.cancelHealthCheck()
+
 	if err := c.connect(); err != nil {
 		return 0, err
 	}
@@ -118,6 +170,7 @@ func (c *topicConsumer) trySubscribe(ctx context.Context) (uint64, error) {
 		Subscription:     c.subscription,
 		SubscriptionType: proto.ConsumerRequest_SubscriptionType(c.subscriptionType),
 		KeyFilters:       c.keyFilters,
+		InitialPosition:  c.initialPosition.toProto(),
 	}
 
 	ctxWithAuth, err := c.client.authService.attachTokenIfNeeded(ctx, c.connectURL)
@@ -129,15 +182,22 @@ func (c *topicConsumer) trySubscribe(ctx context.Context) (uint64, error) {
 	resp, err := c.streamClient.Subscribe(ctxWithProxy, req)
 	if err != nil {
 		if status.Code(err) == codes.AlreadyExists {
-			return 0, fmt.Errorf("consumer already exists: %v", err)
+			return 0, fmt.Errorf("consumer already exists: %w", err)
 		}
 		return 0, err
 	}
 
 	c.consumerID = resp.GetConsumerId()
 
-	if err := c.client.healthCheckService.StartHealthCheck(ctx, c.connectURL, c.brokerAddr, c.proxy, 1, c.consumerID, c.stopSignal); err != nil {
-		return 0, err
+	if cancel, err := c.client.healthCheckService.startHealthCheck(
+		c.connectURL,
+		c.brokerAddr,
+		c.proxy,
+		proto.HealthCheckRequest_Consumer,
+		c.consumerID,
+		c.stopSignal,
+	); err == nil {
+		c.setHealthCheckCancel(cancel)
 	}
 
 	return c.consumerID, nil
@@ -151,15 +211,15 @@ func (c *topicConsumer) lookupNewBroker(ctx context.Context) {
 	}
 }
 
-// receive starts receiving messages from the subscribed topic or topic partition.
-// It continuously polls for new messages and handles them as long as the stopSignal has not been set to true.
-//
-// Parameters:
-// - ctx: The context for managing the receive operation.
-//
-// Returns:
-// - proto.ConsumerService_ReceiveMessagesClient: A client for receiving messages from the broker.
-// - error: An error if the receive client cannot be created or if other issues occur.
+func (c *topicConsumer) prepareRequestContext(ctx context.Context) (context.Context, error) {
+	ctxWithAuth, err := c.client.authService.attachTokenIfNeeded(ctx, c.connectURL)
+	if err != nil {
+		return nil, err
+	}
+	return insertProxyHeader(ctxWithAuth, c.brokerAddr, c.proxy), nil
+}
+
+// receive opens the server-streaming ReceiveMessages call on the broker.
 func (c *topicConsumer) receive(ctx context.Context) (proto.ConsumerService_ReceiveMessagesClient, error) {
 	if c.streamClient == nil {
 		return nil, unrecoverableError("Receive: consumer is not connected")
@@ -170,57 +230,118 @@ func (c *topicConsumer) receive(ctx context.Context) (proto.ConsumerService_Rece
 		ConsumerId: c.consumerID,
 	}
 
-	ctxWithAuth, err := c.client.authService.attachTokenIfNeeded(ctx, c.connectURL)
+	ctxWithProxy, err := c.prepareRequestContext(ctx)
 	if err != nil {
 		return nil, err
 	}
-	ctxWithProxy := insertProxyHeader(ctxWithAuth, c.brokerAddr, c.proxy)
 
 	return c.streamClient.ReceiveMessages(ctxWithProxy, req)
 }
 
 // sendAck sends an acknowledgement for a message to the broker.
-func (c *topicConsumer) sendAck(ctx context.Context, req_id uint64, msg_id *proto.MsgID, subscription_name string) (*proto.AckResponse, error) {
+func (c *topicConsumer) sendAck(ctx context.Context, reqID uint64, msgID *proto.MsgID, subscriptionName string) (*proto.AckResponse, error) {
 	if c.streamClient == nil {
 		return nil, unrecoverableError("SendAck: consumer is not connected")
 	}
 
 	ackReq := &proto.AckRequest{
-		RequestId:        req_id,
-		MsgId:            msg_id,
-		SubscriptionName: subscription_name,
+		RequestId:        reqID,
+		MsgId:            msgID,
+		SubscriptionName: subscriptionName,
 	}
 
-	ctxWithAuth, err := c.client.authService.attachTokenIfNeeded(ctx, c.connectURL)
+	ctxWithProxy, err := c.prepareRequestContext(ctx)
 	if err != nil {
 		return nil, err
 	}
-	ctxWithProxy := insertProxyHeader(ctxWithAuth, c.brokerAddr, c.proxy)
 
 	return c.streamClient.Ack(ctxWithProxy, ackReq)
 }
 
 // sendNack sends a negative acknowledgement for a message to the broker.
-func (c *topicConsumer) sendNack(ctx context.Context, req_id uint64, msg_id *proto.MsgID, subscription_name string, delay_ms *uint64, reason *string) (*proto.NackResponse, error) {
+func (c *topicConsumer) sendNack(ctx context.Context, reqID uint64, msgID *proto.MsgID, subscriptionName string, delayMs *uint64, reason *string) (*proto.NackResponse, error) {
 	if c.streamClient == nil {
 		return nil, unrecoverableError("SendNack: consumer is not connected")
 	}
 
 	nackReq := &proto.NackRequest{
-		RequestId:        req_id,
-		MsgId:            msg_id,
-		SubscriptionName: subscription_name,
-		DelayMs:          delay_ms,
+		RequestId:        reqID,
+		MsgId:            msgID,
+		SubscriptionName: subscriptionName,
+		DelayMs:          delayMs,
 		Reason:           reason,
 	}
 
-	ctxWithAuth, err := c.client.authService.attachTokenIfNeeded(ctx, c.connectURL)
+	ctxWithProxy, err := c.prepareRequestContext(ctx)
 	if err != nil {
 		return nil, err
 	}
-	ctxWithProxy := insertProxyHeader(ctxWithAuth, c.brokerAddr, c.proxy)
 
 	return c.streamClient.Nack(ctxWithProxy, nackReq)
+}
+
+// sendExtendVisibility extends the ack visibility deadline for an in-flight message.
+func (c *topicConsumer) sendExtendVisibility(ctx context.Context, reqID uint64, msgID *proto.MsgID, subscriptionName string, extensionMs uint64) (*proto.ExtendVisibilityResponse, error) {
+	if c.streamClient == nil {
+		return nil, unrecoverableError("ExtendVisibility: consumer is not connected")
+	}
+
+	req := &proto.ExtendVisibilityRequest{
+		RequestId:        reqID,
+		MsgId:            msgID,
+		SubscriptionName: subscriptionName,
+		ExtensionMs:      extensionMs,
+	}
+
+	ctxWithProxy, err := c.prepareRequestContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	return c.streamClient.ExtendVisibility(ctxWithProxy, req)
+}
+
+// sendReportProgress reports incremental progress checkpoint (<= 64 KiB) and extends visibility.
+func (c *topicConsumer) sendReportProgress(ctx context.Context, reqID uint64, msgID *proto.MsgID, subscriptionName string, checkpoint []byte, extensionMs uint64) (*proto.ReportProgressResponse, error) {
+	if c.streamClient == nil {
+		return nil, unrecoverableError("ReportProgress: consumer is not connected")
+	}
+
+	req := &proto.ReportProgressRequest{
+		RequestId:        reqID,
+		MsgId:            msgID,
+		SubscriptionName: subscriptionName,
+		Checkpoint:       checkpoint,
+		ExtensionMs:      extensionMs,
+	}
+
+	ctxWithProxy, err := c.prepareRequestContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	return c.streamClient.ReportProgress(ctxWithProxy, req)
+}
+
+// sendCancelTaskTree cancels all in-flight and queued tasks under rootMsgID.
+func (c *topicConsumer) sendCancelTaskTree(ctx context.Context, reqID uint64, topicName string, rootMsgID string, reason string) (*proto.CancelTaskTreeResponse, error) {
+	if c.streamClient == nil {
+		return nil, unrecoverableError("CancelTaskTree: consumer is not connected")
+	}
+
+	req := &proto.CancelTaskTreeRequest{
+		RequestId: reqID,
+		TopicName: topicName,
+		RootMsgId: rootMsgID,
+		Reason:    reason,
+	}
+
+	ctxWithProxy, err := c.prepareRequestContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	return c.streamClient.CancelTaskTree(ctxWithProxy, req)
 }
 
 func (c *topicConsumer) connect() error {

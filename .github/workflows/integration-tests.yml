@@ -16,6 +16,9 @@ jobs:
         with:
           go-version-file: go.mod
 
+      - name: Run unit tests
+        run: go test -race -v .
+
       - name: Start test cluster
         working-directory: docker
         run: docker compose up -d
@@ -40,7 +43,7 @@ jobs:
           done
 
       - name: Run integration tests
-        run: go test ./integration_tests/ -v -count=1 -timeout 120s
+        run: go test -race ./integration_tests/ -v -count=1 -timeout 180s
 
       - name: Print broker logs on failure
         if: failure()
