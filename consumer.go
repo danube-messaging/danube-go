@@ -10,19 +10,43 @@ import (
 	"github.com/danube-messaging/danube-go/proto"
 )
 
-// SubType is the type of subscription (e.g., EXCLUSIVE, SHARED, FAILOVER).
+const closeRPCTimeout = 2 * time.Second
+
+// SubType is the type of subscription (e.g., Exclusive, Shared, FailOver, KeyShared).
 type SubType int
 
 const (
-	// Exclusive - only one consumer can subscribe to a specific subscription
+	// Exclusive - only one consumer can subscribe to a specific subscription.
 	Exclusive SubType = iota
-	//  Shared - multiple consumers can subscribe, messages are delivered round-robin
+	// Shared - multiple consumers can subscribe, messages are delivered round-robin.
 	Shared
-	// FailOver - similar to exclusive subscriptions, but multiple consumers can subscribe, and one actively receives messages
+	// FailOver - multiple consumers can subscribe, and one actively receives messages.
 	FailOver
-	// KeyShared - messages with the same routing key always go to the same consumer, in order
+	// KeyShared - messages with the same routing key always go to the same consumer, in order.
 	KeyShared
 )
+
+// InitialPosition controls where a new subscription starts reading.
+//
+// Used only when the subscription is created: an existing subscription keeps its
+// position regardless of what a joining consumer specifies.
+type InitialPosition int
+
+const (
+	// InitialPositionLatest starts at messages published after the subscription is created (default).
+	InitialPositionLatest InitialPosition = iota
+	// InitialPositionEarliest starts at the oldest message the topic still retains (reliable topics only).
+	InitialPositionEarliest
+)
+
+func (p InitialPosition) toProto() proto.ConsumerRequest_InitialPosition {
+	switch p {
+	case InitialPositionEarliest:
+		return proto.ConsumerRequest_Earliest
+	default:
+		return proto.ConsumerRequest_Latest
+	}
+}
 
 // Consumer represents a message consumer that subscribes to a topic and receives messages.
 // It handles communication with the message broker and manages the consumer's state.
@@ -36,6 +60,7 @@ type Consumer struct {
 	subscriptionType SubType                   // the type of subscription (e.g., EXCLUSIVE, SHARED, FAILOVER, KEY_SHARED)
 	consumerOptions  ConsumerOptions           // configuration options for the consumer
 	keyFilters       []string                  // key filter patterns for KeyShared subscriptions
+	initialPosition  InitialPosition           // where a new subscription starts reading
 	shutdown         *atomic.Bool
 	receiveCancel    context.CancelFunc
 	receiveWg        sync.WaitGroup
@@ -47,6 +72,7 @@ func newConsumer(
 	subType *SubType,
 	options ConsumerOptions,
 	keyFilters []string,
+	initialPosition InitialPosition,
 ) *Consumer {
 	var subscriptionType SubType
 	if subType != nil {
@@ -63,40 +89,32 @@ func newConsumer(
 		subscriptionType: subscriptionType,
 		consumerOptions:  options,
 		keyFilters:       keyFilters,
+		initialPosition:  initialPosition,
 		shutdown:         &atomic.Bool{},
 	}
 }
 
 // Subscribe initializes the subscription to the non-partitioned or partitioned topic and starts the health check service.
-// It establishes a gRPC connection with the brokers and requests to subscribe to the topic.
-//
-// Parameters:
-// - ctx: The context for managing the subscription lifecycle.
-//
-// Returns:
-// - error: An error if the subscription fails or if initialization encounters issues.
 func (c *Consumer) Subscribe(ctx context.Context) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	// Get topic partitions
 	partitions, err := c.client.lookupService.topicPartitions(ctx, c.client.URI, c.topicName)
 	if err != nil {
 		return err
 	}
 
-	// Initialize the consumers map
-	consumers := make(map[string]*topicConsumer)
+	consumers := make(map[string]*topicConsumer, len(partitions))
+	var mapMu sync.Mutex
+	var wg sync.WaitGroup
+	var firstErr error
+	var errOnce sync.Once
 
-	// Channels to collect errors and results
-	errChan := make(chan error, len(partitions))
-	doneChan := make(chan struct{}, len(partitions))
-
-	// Create and subscribe to topicConsumer
 	for _, partition := range partitions {
 		partition := partition
+		wg.Add(1)
 		go func() {
-			defer func() { doneChan <- struct{}{} }()
+			defer wg.Done()
 
 			tc := newTopicConsumer(
 				c.client,
@@ -105,31 +123,35 @@ func (c *Consumer) Subscribe(ctx context.Context) error {
 				c.subscription,
 				&c.subscriptionType,
 				c.keyFilters,
+				c.initialPosition,
 				c.consumerOptions,
 			)
 
-			// Subscribe the topicConsumer and handle result
-			if _, err := tc.subscribe(ctx); err != nil {
-				errChan <- err
+			if _, subErr := tc.subscribe(ctx); subErr != nil {
+				errOnce.Do(func() {
+					firstErr = subErr
+				})
 				return
 			}
 
+			mapMu.Lock()
 			consumers[partition] = &tc
+			mapMu.Unlock()
 		}()
 	}
 
-	// Wait for all goroutines to complete and check for errors
-	for i := 0; i < len(partitions); i++ {
-		select {
-		case err := <-errChan:
-			return err
-		case <-doneChan:
-			// Successful completion
+	wg.Wait()
+
+	if firstErr != nil {
+		for _, tc := range consumers {
+			tc.stop()
+			tc.closeOnBroker(closeRPCTimeout)
 		}
+		return firstErr
 	}
 
 	if len(consumers) == 0 {
-		return fmt.Errorf("no partitions found")
+		return fmt.Errorf("no partitions found for '%s'", c.topicName)
 	}
 
 	c.consumers = consumers
@@ -138,22 +160,21 @@ func (c *Consumer) Subscribe(ctx context.Context) error {
 }
 
 // Receive starts receiving messages from the subscribed partitioned or non-partitioned topic.
-// It continuously polls for new messages and handles them as long as the stopSignal has not been set to true.
-//
-// Parameters:
-// - ctx: The context for managing the receive operation.
-//
-// Returns:
-// - StreamMessage channel for receiving messages from the broker.
-// - error: An error if the receive client cannot be created or if other issues occur.
 func (c *Consumer) Receive(ctx context.Context) (chan *proto.StreamMessage, error) {
 	msgChan := make(chan *proto.StreamMessage, 100)
 	ctxWithCancel, cancel := context.WithCancel(ctx)
+
+	c.mu.Lock()
 	c.receiveCancel = cancel
+	consumersSnapshot := make([]*topicConsumer, 0, len(c.consumers))
+	for _, tc := range c.consumers {
+		consumersSnapshot = append(consumersSnapshot, tc)
+	}
+	c.mu.Unlock()
 
 	retryManager := newRetryManager(c.consumerOptions.MaxRetries, c.consumerOptions.BaseBackoffMs, c.consumerOptions.MaxBackoffMs)
 
-	for _, consumer := range c.consumers {
+	for _, consumer := range consumersSnapshot {
 		consumer := consumer
 		c.receiveWg.Add(1)
 		go func() {
@@ -170,31 +191,95 @@ func (c *Consumer) Receive(ctx context.Context) (chan *proto.StreamMessage, erro
 	return msgChan, nil
 }
 
+func (c *Consumer) getTopicConsumer(topicName string) (*topicConsumer, error) {
+	c.mu.Lock()
+	tc, ok := c.consumers[topicName]
+	c.mu.Unlock()
+	if !ok || tc == nil {
+		return nil, unrecoverableError(fmt.Sprintf("TopicConsumer not found for topic %s", topicName))
+	}
+	return tc, nil
+}
+
 // Ack acknowledges a received message.
 func (c *Consumer) Ack(ctx context.Context, message *proto.StreamMessage) (*proto.AckResponse, error) {
-	topic_name := message.GetMsgId().GetTopicName()
-	topic_consumer := c.consumers[topic_name]
-	return topic_consumer.sendAck(ctx, message.GetRequestId(), message.GetMsgId(), c.subscription)
+	if message == nil || message.GetMsgId() == nil {
+		return nil, unrecoverableError("Ack: message or msg_id is nil")
+	}
+	tc, err := c.getTopicConsumer(message.GetMsgId().GetTopicName())
+	if err != nil {
+		return nil, err
+	}
+	return tc.sendAck(ctx, message.GetRequestId(), message.GetMsgId(), c.subscription)
 }
 
 // Nack sends a negative acknowledgement for a received message.
 func (c *Consumer) Nack(ctx context.Context, message *proto.StreamMessage, delayMs *uint64, reason *string) (*proto.NackResponse, error) {
-	topic_name := message.GetMsgId().GetTopicName()
-	topic_consumer := c.consumers[topic_name]
-	return topic_consumer.sendNack(ctx, message.GetRequestId(), message.GetMsgId(), c.subscription, delayMs, reason)
+	if message == nil || message.GetMsgId() == nil {
+		return nil, unrecoverableError("Nack: message or msg_id is nil")
+	}
+	tc, err := c.getTopicConsumer(message.GetMsgId().GetTopicName())
+	if err != nil {
+		return nil, err
+	}
+	return tc.sendNack(ctx, message.GetRequestId(), message.GetMsgId(), c.subscription, delayMs, reason)
 }
 
-// Close stops receive loops and signals topic consumers to stop.
+// ExtendLease extends the ack visibility lease deadline for an in-flight message on the broker.
+func (c *Consumer) ExtendLease(ctx context.Context, message *proto.StreamMessage, extensionMs uint64) (*proto.ExtendVisibilityResponse, error) {
+	if message == nil || message.GetMsgId() == nil {
+		return nil, unrecoverableError("ExtendLease: message or msg_id is nil")
+	}
+	tc, err := c.getTopicConsumer(message.GetMsgId().GetTopicName())
+	if err != nil {
+		return nil, err
+	}
+	return tc.sendExtendVisibility(ctx, message.GetRequestId(), message.GetMsgId(), c.subscription, extensionMs)
+}
+
+// ReportProgress reports an incremental progress checkpoint (<= 64 KiB) and optionally extends the visibility lease.
+func (c *Consumer) ReportProgress(ctx context.Context, message *proto.StreamMessage, checkpoint []byte, extensionMs uint64) (*proto.ReportProgressResponse, error) {
+	if message == nil || message.GetMsgId() == nil {
+		return nil, unrecoverableError("ReportProgress: message or msg_id is nil")
+	}
+	tc, err := c.getTopicConsumer(message.GetMsgId().GetTopicName())
+	if err != nil {
+		return nil, err
+	}
+	return tc.sendReportProgress(ctx, message.GetRequestId(), message.GetMsgId(), c.subscription, checkpoint, extensionMs)
+}
+
+// CancelTaskTree cancels all in-flight and queued tasks under rootMsgID on topicName.
+func (c *Consumer) CancelTaskTree(ctx context.Context, topicName string, rootMsgID string, reason string) (*proto.CancelTaskTreeResponse, error) {
+	tc, err := c.getTopicConsumer(topicName)
+	if err != nil {
+		return nil, err
+	}
+	return tc.sendCancelTaskTree(ctx, 0, topicName, rootMsgID, reason)
+}
+
+// Close stops receive loops, cancels health checks, and notifies the broker so
+// a fail-over standby or new exclusive consumer can take over immediately.
 func (c *Consumer) Close() {
 	c.shutdown.Store(true)
-	if c.receiveCancel != nil {
-		c.receiveCancel()
+
+	c.mu.Lock()
+	cancel := c.receiveCancel
+	c.receiveCancel = nil
+	c.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
 	}
+
+	c.receiveWg.Wait()
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	for _, consumer := range c.consumers {
 		consumer.stop()
+		consumer.closeOnBroker(closeRPCTimeout)
 	}
-	// allow broker to observe closure
-	time.Sleep(100 * time.Millisecond)
 }
 
 func partitionReceiveLoop(
@@ -228,7 +313,7 @@ func partitionReceiveLoop(
 			}
 		}
 
-		if shutdown.Load() {
+		if shutdown.Load() || ctx.Err() != nil {
 			return
 		}
 
@@ -258,7 +343,9 @@ func partitionReceiveLoop(
 				continue
 			}
 			backoff := retryManager.calculateBackoff(attempts - 1)
-			time.Sleep(backoff)
+			if sleepErr := sleepWithContext(ctx, backoff); sleepErr != nil {
+				return
+			}
 			continue
 		}
 

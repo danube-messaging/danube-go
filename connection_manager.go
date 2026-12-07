@@ -2,13 +2,18 @@ package danube
 
 import (
 	"crypto/tls"
+	"errors"
 	"sync"
 )
 
-type brokerAddress struct {
+// BrokerAddress holds resolved routing information for a broker owning a topic.
+type BrokerAddress struct {
+	// ConnectURL is the address used to establish the gRPC connection (may be a proxy).
 	ConnectURL string
-	BrokerURL  string
-	Proxy      bool
+	// BrokerURL is the internal broker identity address (used for x-danube-broker-url).
+	BrokerURL string
+	// Proxy is true when ConnectURL points to a proxy rather than directly to the broker.
+	Proxy bool
 }
 
 type connectionStatus struct {
@@ -23,12 +28,12 @@ type TokenSupplier func() string
 
 // ConnectionOptions configures how the client connects to the broker.
 type ConnectionOptions struct {
-	DialOptions    []DialOption // Optional gRPC dial options.
-	TLSConfig      *tls.Config  // TLS configuration (required when UseTLS is true).
-	UseTLS         bool         // Enable TLS/mTLS for the connection.
-	Token          string       // Static JWT token for authentication.
+	DialOptions    []DialOption  // Optional gRPC dial options.
+	TLSConfig      *tls.Config   // TLS configuration (required when UseTLS is true).
+	UseTLS         bool          // Enable TLS/mTLS for the connection.
+	Token          string        // Static JWT token for authentication.
 	TokenSupplier  TokenSupplier // Dynamic token supplier called per-request.
-	InternalBroker string       // Broker-internal identity header (broker-to-broker only).
+	InternalBroker string        // Broker-internal identity header (broker-to-broker only).
 }
 
 // resolveToken returns the current token. If a supplier is set, it calls
@@ -42,15 +47,15 @@ func (opts *ConnectionOptions) resolveToken() string {
 }
 
 type connectionManager struct {
-	connections       map[brokerAddress]*connectionStatus
+	connections       map[BrokerAddress]*connectionStatus
 	connectionOptions ConnectionOptions
 	connectionsMutex  sync.Mutex
 }
 
-// NewConnectionManager creates a new ConnectionManager.
+// newConnectionManager creates a new connectionManager.
 func newConnectionManager(options ConnectionOptions) *connectionManager {
 	return &connectionManager{
-		connections:       make(map[brokerAddress]*connectionStatus),
+		connections:       make(map[BrokerAddress]*connectionStatus),
 		connectionOptions: options,
 	}
 }
@@ -60,7 +65,7 @@ func (cm *connectionManager) getConnection(brokerURL, connectURL string) (*rpcCo
 	defer cm.connectionsMutex.Unlock()
 
 	proxy := brokerURL != connectURL
-	broker := brokerAddress{
+	broker := BrokerAddress{
 		ConnectURL: connectURL,
 		BrokerURL:  brokerURL,
 		Proxy:      proxy,
@@ -81,4 +86,20 @@ func (cm *connectionManager) getConnection(brokerURL, connectURL string) (*rpcCo
 	}
 	cm.connections[broker].Connected = rpcConn
 	return rpcConn, nil
+}
+
+func (cm *connectionManager) close() error {
+	cm.connectionsMutex.Lock()
+	defer cm.connectionsMutex.Unlock()
+
+	var errs []error
+	for key, st := range cm.connections {
+		if st != nil && st.Connected != nil && st.Connected.grpcConn != nil {
+			if err := st.Connected.grpcConn.Close(); err != nil {
+				errs = append(errs, err)
+			}
+		}
+		delete(cm.connections, key)
+	}
+	return errors.Join(errs...)
 }

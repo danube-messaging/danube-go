@@ -29,18 +29,12 @@ func newProducerBuilder(client *DanubeClient) *ProducerBuilder {
 }
 
 // WithTopic sets the topic name for the producer. This is a required field.
-//
-// Parameters:
-// - topic: The name of the topic for the producer.
 func (pb *ProducerBuilder) WithTopic(topic string) *ProducerBuilder {
 	pb.topic = topic
 	return pb
 }
 
 // WithName sets the name of the producer. This is a required field.
-//
-// Parameters:
-// - producerName: The name assigned to the producer instance.
 func (pb *ProducerBuilder) WithName(producerName string) *ProducerBuilder {
 	pb.producerName = producerName
 	return pb
@@ -86,46 +80,40 @@ func (pb *ProducerBuilder) WithSchemaReference(schemaRef *proto.SchemaReference)
 }
 
 // WithDispatchStrategy sets the dispatch strategy for the producer.
-// This method configures the retention strategy for the producer, which determines how messages are stored and managed.
-//
-// Parameters:
-// - dispatch_strategy: The dispatch strategy for the producer.
 func (pb *ProducerBuilder) WithDispatchStrategy(dispatch_strategy *ConfigDispatchStrategy) *ProducerBuilder {
 	pb.dispatch_strategy = dispatch_strategy
 	return pb
 }
 
+// WithReliableDispatch configures the producer to use reliable (WAL-backed) dispatch.
+func (pb *ProducerBuilder) WithReliableDispatch() *ProducerBuilder {
+	pb.dispatch_strategy = NewReliableDispatchStrategy()
+	return pb
+}
+
 // WithPartitions sets the number of topic partitions.
-//
-// Parameters:
-// - partitions: The number of partitions for a new topic.
+// Omit (or leave 0) for a non-partitioned topic or to auto-discover partitions of an existing topic.
 func (pb *ProducerBuilder) WithPartitions(partitions int32) *ProducerBuilder {
 	pb.partitions = partitions
 	return pb
 }
 
-// WithOptions sets the configuration options for the producer. This allows for customization
-// of producer behavior.
-//
-// Parameters:
-// - options: Configuration options for the producer.
+// WithOptions sets the configuration options for the producer.
 func (pb *ProducerBuilder) WithOptions(options ProducerOptions) *ProducerBuilder {
 	pb.producerOptions = options
 	return pb
 }
 
 // Build creates a new Producer instance using the settings configured in the ProducerBuilder.
-// It performs validation to ensure that required fields are set before creating the producer.
-//
-// Returns:
-// - *Producer: A pointer to the newly created Producer instance if successful.
-// - error: An error if required fields are missing or if producer creation fails.
 func (pb *ProducerBuilder) Build() (*Producer, error) {
 	if pb.topic == "" {
 		return nil, fmt.Errorf("topic must be set")
 	}
 	if pb.producerName == "" {
 		return nil, fmt.Errorf("producer name must be set")
+	}
+	if pb.partitions < 0 {
+		return nil, fmt.Errorf("partitions must be >= 0")
 	}
 
 	return newProducer(
