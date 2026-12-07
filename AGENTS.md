@@ -49,3 +49,4 @@ cd docker && docker compose up -d
 go test -race ./integration_tests/ -v -count=1 -timeout 180s
 cd docker && docker compose down -v
 ```
+
