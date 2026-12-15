@@ -25,6 +25,7 @@ const (
 	SchemaRegistry_ListVersions_FullMethodName                = "/danube_schema.SchemaRegistry/ListVersions"
 	SchemaRegistry_CheckCompatibility_FullMethodName          = "/danube_schema.SchemaRegistry/CheckCompatibility"
 	SchemaRegistry_DeleteSchemaVersion_FullMethodName         = "/danube_schema.SchemaRegistry/DeleteSchemaVersion"
+	SchemaRegistry_DeleteSubject_FullMethodName               = "/danube_schema.SchemaRegistry/DeleteSubject"
 	SchemaRegistry_SetCompatibilityMode_FullMethodName        = "/danube_schema.SchemaRegistry/SetCompatibilityMode"
 	SchemaRegistry_ConfigureTopicSchema_FullMethodName        = "/danube_schema.SchemaRegistry/ConfigureTopicSchema"
 	SchemaRegistry_UpdateTopicValidationPolicy_FullMethodName = "/danube_schema.SchemaRegistry/UpdateTopicValidationPolicy"
@@ -48,8 +49,10 @@ type SchemaRegistryClient interface {
 	ListVersions(ctx context.Context, in *ListVersionsRequest, opts ...grpc.CallOption) (*ListVersionsResponse, error)
 	// Check if a new schema is compatible with existing versions
 	CheckCompatibility(ctx context.Context, in *CheckCompatibilityRequest, opts ...grpc.CallOption) (*CheckCompatibilityResponse, error)
-	// Delete a specific schema version
+	// Delete a schema version: soft by default (hidden, still readable by id + version)
 	DeleteSchemaVersion(ctx context.Context, in *DeleteSchemaVersionRequest, opts ...grpc.CallOption) (*DeleteSchemaVersionResponse, error)
+	// Delete every version of a subject: soft by default, permanent removes its schema id
+	DeleteSubject(ctx context.Context, in *DeleteSubjectRequest, opts ...grpc.CallOption) (*DeleteSubjectResponse, error)
 	// Set or update compatibility mode for a subject
 	SetCompatibilityMode(ctx context.Context, in *SetCompatibilityModeRequest, opts ...grpc.CallOption) (*SetCompatibilityModeResponse, error)
 	// Configure schema settings for a topic (admin-only)
@@ -131,6 +134,16 @@ func (c *schemaRegistryClient) DeleteSchemaVersion(ctx context.Context, in *Dele
 	return out, nil
 }
 
+func (c *schemaRegistryClient) DeleteSubject(ctx context.Context, in *DeleteSubjectRequest, opts ...grpc.CallOption) (*DeleteSubjectResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(DeleteSubjectResponse)
+	err := c.cc.Invoke(ctx, SchemaRegistry_DeleteSubject_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *schemaRegistryClient) SetCompatibilityMode(ctx context.Context, in *SetCompatibilityModeRequest, opts ...grpc.CallOption) (*SetCompatibilityModeResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(SetCompatibilityModeResponse)
@@ -197,8 +210,10 @@ type SchemaRegistryServer interface {
 	ListVersions(context.Context, *ListVersionsRequest) (*ListVersionsResponse, error)
 	// Check if a new schema is compatible with existing versions
 	CheckCompatibility(context.Context, *CheckCompatibilityRequest) (*CheckCompatibilityResponse, error)
-	// Delete a specific schema version
+	// Delete a schema version: soft by default (hidden, still readable by id + version)
 	DeleteSchemaVersion(context.Context, *DeleteSchemaVersionRequest) (*DeleteSchemaVersionResponse, error)
+	// Delete every version of a subject: soft by default, permanent removes its schema id
+	DeleteSubject(context.Context, *DeleteSubjectRequest) (*DeleteSubjectResponse, error)
 	// Set or update compatibility mode for a subject
 	SetCompatibilityMode(context.Context, *SetCompatibilityModeRequest) (*SetCompatibilityModeResponse, error)
 	// Configure schema settings for a topic (admin-only)
@@ -237,6 +252,9 @@ func (UnimplementedSchemaRegistryServer) CheckCompatibility(context.Context, *Ch
 }
 func (UnimplementedSchemaRegistryServer) DeleteSchemaVersion(context.Context, *DeleteSchemaVersionRequest) (*DeleteSchemaVersionResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method DeleteSchemaVersion not implemented")
+}
+func (UnimplementedSchemaRegistryServer) DeleteSubject(context.Context, *DeleteSubjectRequest) (*DeleteSubjectResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method DeleteSubject not implemented")
 }
 func (UnimplementedSchemaRegistryServer) SetCompatibilityMode(context.Context, *SetCompatibilityModeRequest) (*SetCompatibilityModeResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method SetCompatibilityMode not implemented")
@@ -382,6 +400,24 @@ func _SchemaRegistry_DeleteSchemaVersion_Handler(srv interface{}, ctx context.Co
 	return interceptor(ctx, in, info, handler)
 }
 
+func _SchemaRegistry_DeleteSubject_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(DeleteSubjectRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(SchemaRegistryServer).DeleteSubject(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: SchemaRegistry_DeleteSubject_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(SchemaRegistryServer).DeleteSubject(ctx, req.(*DeleteSubjectRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _SchemaRegistry_SetCompatibilityMode_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(SetCompatibilityModeRequest)
 	if err := dec(in); err != nil {
@@ -502,6 +538,10 @@ var SchemaRegistry_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "DeleteSchemaVersion",
 			Handler:    _SchemaRegistry_DeleteSchemaVersion_Handler,
+		},
+		{
+			MethodName: "DeleteSubject",
+			Handler:    _SchemaRegistry_DeleteSubject_Handler,
 		},
 		{
 			MethodName: "SetCompatibilityMode",
