@@ -2,7 +2,6 @@ package danube
 
 import (
 	"fmt"
-	"strings"
 
 	"github.com/danube-messaging/danube-go/proto"
 )
@@ -33,9 +32,9 @@ func (c CompatibilityMode) AsString() string {
 	}
 }
 
-// ParseCompatibilityMode parses a compatibility mode string.
+// ParseCompatibilityMode parses a lowercase compatibility mode name, as the broker sends it.
 func ParseCompatibilityMode(value string) (CompatibilityMode, error) {
-	switch strings.ToLower(value) {
+	switch value {
 	case "none":
 		return CompatibilityNone, nil
 	case "backward":
@@ -45,7 +44,7 @@ func ParseCompatibilityMode(value string) (CompatibilityMode, error) {
 	case "full":
 		return CompatibilityFull, nil
 	default:
-		return CompatibilityBackward, fmt.Errorf("unknown compatibility mode: %s", value)
+		return CompatibilityBackward, fmt.Errorf("unknown compatibility mode '%s'; use none, backward, forward or full", value)
 	}
 }
 
@@ -55,11 +54,18 @@ type SchemaType int
 const (
 	SchemaTypeBytes SchemaType = iota
 	SchemaTypeString
+	// SchemaTypeNumber is a number as UTF-8 decimal text, e.g. "21.5" or "-3"
+	// (no whitespace, NaN or infinity).
 	SchemaTypeNumber
 	SchemaTypeAvro
 	SchemaTypeJSONSchema
-	SchemaTypeProtobuf
 )
+
+// HasDefinition reports whether the type carries a schema definition
+// (JSON Schema and Avro do; string, number and bytes take none).
+func (s SchemaType) HasDefinition() bool {
+	return s == SchemaTypeAvro || s == SchemaTypeJSONSchema
+}
 
 // AsString returns the wire representation of the schema type.
 func (s SchemaType) AsString() string {
@@ -74,16 +80,14 @@ func (s SchemaType) AsString() string {
 		return "avro"
 	case SchemaTypeJSONSchema:
 		return "json_schema"
-	case SchemaTypeProtobuf:
-		return "protobuf"
 	default:
 		return "bytes"
 	}
 }
 
-// ParseSchemaType parses a schema type string.
+// ParseSchemaType parses a lowercase schema type name, as the broker sends it.
 func ParseSchemaType(value string) (SchemaType, error) {
-	switch strings.ToLower(value) {
+	switch value {
 	case "bytes":
 		return SchemaTypeBytes, nil
 	case "string":
@@ -92,16 +96,16 @@ func ParseSchemaType(value string) (SchemaType, error) {
 		return SchemaTypeNumber, nil
 	case "avro":
 		return SchemaTypeAvro, nil
-	case "json_schema", "jsonschema":
+	case "json_schema":
 		return SchemaTypeJSONSchema, nil
-	case "protobuf", "proto":
-		return SchemaTypeProtobuf, nil
 	default:
-		return SchemaTypeBytes, fmt.Errorf("unknown schema type: %s", value)
+		return SchemaTypeBytes, fmt.Errorf("unsupported schema type '%s'; use json_schema, avro, string, number, or bytes", value)
 	}
 }
 
 // SchemaInfo is a user-friendly wrapper around GetSchemaResponse.
+// SchemaDefinition holds the schema exactly as registered (JSON Schema or Avro
+// JSON); it is empty for string, number and bytes.
 type SchemaInfo struct {
 	SchemaID         uint64
 	Subject          string

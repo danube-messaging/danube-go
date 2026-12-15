@@ -2071,8 +2071,10 @@ type ListSegmentDescriptorsRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Fully qualified topic name (e.g., "default/sensor-data")
 	Topic string `protobuf:"bytes,1,opt,name=topic,proto3" json:"topic,omitempty"`
-	// Only return segments with start_offset > this value (for incremental polling)
-	AfterOffset   uint64 `protobuf:"varint,2,opt,name=after_offset,json=afterOffset,proto3" json:"after_offset,omitempty"`
+	// Last offset the caller has already processed. When set, only segments with
+	// end_offset > after_offset are returned (incremental polling). When unset, all
+	// completed segments are returned, including the one starting at offset 0.
+	AfterOffset   *uint64 `protobuf:"varint,2,opt,name=after_offset,json=afterOffset,proto3,oneof" json:"after_offset,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -2115,8 +2117,8 @@ func (x *ListSegmentDescriptorsRequest) GetTopic() string {
 }
 
 func (x *ListSegmentDescriptorsRequest) GetAfterOffset() uint64 {
-	if x != nil {
-		return x.AfterOffset
+	if x != nil && x.AfterOffset != nil {
+		return *x.AfterOffset
 	}
 	return 0
 }
@@ -2448,10 +2450,11 @@ const file_DanubeApi_proto_rawDesc = "" +
 	"\x06status\x18\x01 \x01(\x0e2(.danube.HealthCheckResponse.ClientStatusR\x06status\"!\n" +
 	"\fClientStatus\x12\x06\n" +
 	"\x02OK\x10\x00\x12\t\n" +
-	"\x05CLOSE\x10\x01\"X\n" +
+	"\x05CLOSE\x10\x01\"n\n" +
 	"\x1dListSegmentDescriptorsRequest\x12\x14\n" +
-	"\x05topic\x18\x01 \x01(\tR\x05topic\x12!\n" +
-	"\fafter_offset\x18\x02 \x01(\x04R\vafterOffset\"\\\n" +
+	"\x05topic\x18\x01 \x01(\tR\x05topic\x12&\n" +
+	"\fafter_offset\x18\x02 \x01(\x04H\x00R\vafterOffset\x88\x01\x01B\x0f\n" +
+	"\r_after_offset\"\\\n" +
 	"\x1eListSegmentDescriptorsResponse\x12:\n" +
 	"\bsegments\x18\x01 \x03(\v2\x1e.danube.SegmentDescriptorProtoR\bsegments\"\xc0\x01\n" +
 	"\x16SegmentDescriptorProto\x12\x1d\n" +
@@ -2607,6 +2610,7 @@ func file_DanubeApi_proto_init() {
 	}
 	file_DanubeApi_proto_msgTypes[9].OneofWrappers = []any{}
 	file_DanubeApi_proto_msgTypes[13].OneofWrappers = []any{}
+	file_DanubeApi_proto_msgTypes[26].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{

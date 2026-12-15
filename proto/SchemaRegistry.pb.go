@@ -24,9 +24,9 @@ const (
 // Request to register a new schema
 type RegisterSchemaRequest struct {
 	state            protoimpl.MessageState `protogen:"open.v1"`
-	Subject          string                 `protobuf:"bytes,1,opt,name=subject,proto3" json:"subject,omitempty"`                                           // Subject name (defaults to topic name)
-	SchemaType       string                 `protobuf:"bytes,2,opt,name=schema_type,json=schemaType,proto3" json:"schema_type,omitempty"`                   // "avro", "json_schema", "protobuf", "bytes", "string", "number"
-	SchemaDefinition []byte                 `protobuf:"bytes,3,opt,name=schema_definition,json=schemaDefinition,proto3" json:"schema_definition,omitempty"` // Schema content (JSON for Avro/JSON Schema, proto for Protobuf)
+	Subject          string                 `protobuf:"bytes,1,opt,name=subject,proto3" json:"subject,omitempty"`                                           // Subject name: no '/', '..', whitespace, or leading '_'
+	SchemaType       string                 `protobuf:"bytes,2,opt,name=schema_type,json=schemaType,proto3" json:"schema_type,omitempty"`                   // "json_schema", "avro", "string", "number", "bytes"
+	SchemaDefinition []byte                 `protobuf:"bytes,3,opt,name=schema_definition,json=schemaDefinition,proto3" json:"schema_definition,omitempty"` // Schema text for json_schema/avro (max 256 KiB); empty for primitives
 	Description      string                 `protobuf:"bytes,4,opt,name=description,proto3" json:"description,omitempty"`                                   // Human-readable description
 	CreatedBy        string                 `protobuf:"bytes,5,opt,name=created_by,json=createdBy,proto3" json:"created_by,omitempty"`                      // Creator identifier
 	Tags             []string               `protobuf:"bytes,6,rep,name=tags,proto3" json:"tags,omitempty"`                                                 // Tags for categorization
@@ -109,7 +109,7 @@ func (x *RegisterSchemaRequest) GetTags() []string {
 // Response after registering a schema
 type RegisterSchemaResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	SchemaId      uint64                 `protobuf:"varint,1,opt,name=schema_id,json=schemaId,proto3" json:"schema_id,omitempty"`               // Globally unique schema ID
+	SchemaId      uint64                 `protobuf:"varint,1,opt,name=schema_id,json=schemaId,proto3" json:"schema_id,omitempty"`               // Schema ID of the subject, shared by all its versions
 	Version       uint32                 `protobuf:"varint,2,opt,name=version,proto3" json:"version,omitempty"`                                 // Version number for this subject
 	IsNewVersion  bool                   `protobuf:"varint,3,opt,name=is_new_version,json=isNewVersion,proto3" json:"is_new_version,omitempty"` // false if exact schema already exists
 	Fingerprint   string                 `protobuf:"bytes,4,opt,name=fingerprint,proto3" json:"fingerprint,omitempty"`                          // SHA-256 hash of schema for client caching
@@ -178,8 +178,9 @@ func (x *RegisterSchemaResponse) GetFingerprint() string {
 // Request to get a schema by ID
 type GetSchemaRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	SchemaId      uint64                 `protobuf:"varint,1,opt,name=schema_id,json=schemaId,proto3" json:"schema_id,omitempty"` // Global schema ID
-	Version       *uint32                `protobuf:"varint,2,opt,name=version,proto3,oneof" json:"version,omitempty"`             // Optional version, if omitted returns latest
+	SchemaId      uint64                 `protobuf:"varint,1,opt,name=schema_id,json=schemaId,proto3" json:"schema_id,omitempty"` // Schema ID of a subject (ignored when subject is set)
+	Version       *uint32                `protobuf:"varint,2,opt,name=version,proto3,oneof" json:"version,omitempty"`             // Version (soft-deleted ones included); omitted: latest active
+	Subject       *string                `protobuf:"bytes,3,opt,name=subject,proto3,oneof" json:"subject,omitempty"`              // Look up by subject instead of schema_id
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -228,20 +229,28 @@ func (x *GetSchemaRequest) GetVersion() uint32 {
 	return 0
 }
 
+func (x *GetSchemaRequest) GetSubject() string {
+	if x != nil && x.Subject != nil {
+		return *x.Subject
+	}
+	return ""
+}
+
 // Response containing schema details
 type GetSchemaResponse struct {
-	state             protoimpl.MessageState `protogen:"open.v1"`
-	SchemaId          uint64                 `protobuf:"varint,1,opt,name=schema_id,json=schemaId,proto3" json:"schema_id,omitempty"`
-	Version           uint32                 `protobuf:"varint,2,opt,name=version,proto3" json:"version,omitempty"`
-	Subject           string                 `protobuf:"bytes,3,opt,name=subject,proto3" json:"subject,omitempty"`
-	SchemaType        string                 `protobuf:"bytes,4,opt,name=schema_type,json=schemaType,proto3" json:"schema_type,omitempty"`
-	SchemaDefinition  []byte                 `protobuf:"bytes,5,opt,name=schema_definition,json=schemaDefinition,proto3" json:"schema_definition,omitempty"`
-	Description       string                 `protobuf:"bytes,6,opt,name=description,proto3" json:"description,omitempty"`
-	CreatedAt         uint64                 `protobuf:"varint,7,opt,name=created_at,json=createdAt,proto3" json:"created_at,omitempty"`
-	CreatedBy         string                 `protobuf:"bytes,8,opt,name=created_by,json=createdBy,proto3" json:"created_by,omitempty"`
-	Tags              []string               `protobuf:"bytes,9,rep,name=tags,proto3" json:"tags,omitempty"`
-	Fingerprint       string                 `protobuf:"bytes,10,opt,name=fingerprint,proto3" json:"fingerprint,omitempty"`
-	CompatibilityMode string                 `protobuf:"bytes,11,opt,name=compatibility_mode,json=compatibilityMode,proto3" json:"compatibility_mode,omitempty"`
+	state    protoimpl.MessageState `protogen:"open.v1"`
+	SchemaId uint64                 `protobuf:"varint,1,opt,name=schema_id,json=schemaId,proto3" json:"schema_id,omitempty"`
+	Version  uint32                 `protobuf:"varint,2,opt,name=version,proto3" json:"version,omitempty"`
+	Subject  string                 `protobuf:"bytes,3,opt,name=subject,proto3" json:"subject,omitempty"`
+	// schema_definition (field 5) holds the exact bytes that were registered
+	SchemaType        string   `protobuf:"bytes,4,opt,name=schema_type,json=schemaType,proto3" json:"schema_type,omitempty"`
+	SchemaDefinition  []byte   `protobuf:"bytes,5,opt,name=schema_definition,json=schemaDefinition,proto3" json:"schema_definition,omitempty"`
+	Description       string   `protobuf:"bytes,6,opt,name=description,proto3" json:"description,omitempty"`
+	CreatedAt         uint64   `protobuf:"varint,7,opt,name=created_at,json=createdAt,proto3" json:"created_at,omitempty"`
+	CreatedBy         string   `protobuf:"bytes,8,opt,name=created_by,json=createdBy,proto3" json:"created_by,omitempty"`
+	Tags              []string `protobuf:"bytes,9,rep,name=tags,proto3" json:"tags,omitempty"`
+	Fingerprint       string   `protobuf:"bytes,10,opt,name=fingerprint,proto3" json:"fingerprint,omitempty"`
+	CompatibilityMode string   `protobuf:"bytes,11,opt,name=compatibility_mode,json=compatibilityMode,proto3" json:"compatibility_mode,omitempty"`
 	unknownFields     protoimpl.UnknownFields
 	sizeCache         protoimpl.SizeCache
 }
@@ -700,6 +709,8 @@ type DeleteSchemaVersionRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Subject       string                 `protobuf:"bytes,1,opt,name=subject,proto3" json:"subject,omitempty"`
 	Version       uint32                 `protobuf:"varint,2,opt,name=version,proto3" json:"version,omitempty"`
+	Permanent     bool                   `protobuf:"varint,3,opt,name=permanent,proto3" json:"permanent,omitempty"` // Remove the body; default is a soft delete
+	Force         bool                   `protobuf:"varint,4,opt,name=force,proto3" json:"force,omitempty"`         // Allow a permanent delete of the last version of a subject still in use
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -746,6 +757,20 @@ func (x *DeleteSchemaVersionRequest) GetVersion() uint32 {
 		return x.Version
 	}
 	return 0
+}
+
+func (x *DeleteSchemaVersionRequest) GetPermanent() bool {
+	if x != nil {
+		return x.Permanent
+	}
+	return false
+}
+
+func (x *DeleteSchemaVersionRequest) GetForce() bool {
+	if x != nil {
+		return x.Force
+	}
+	return false
 }
 
 // Response for delete operation
@@ -801,6 +826,119 @@ func (x *DeleteSchemaVersionResponse) GetMessage() string {
 	return ""
 }
 
+// Request to delete every version of a subject
+type DeleteSubjectRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Subject       string                 `protobuf:"bytes,1,opt,name=subject,proto3" json:"subject,omitempty"`
+	Permanent     bool                   `protobuf:"varint,2,opt,name=permanent,proto3" json:"permanent,omitempty"` // Remove the subject and its schema id; default is a soft delete
+	Force         bool                   `protobuf:"varint,3,opt,name=force,proto3" json:"force,omitempty"`         // Allow a permanent delete while topics or edges still use the subject
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *DeleteSubjectRequest) Reset() {
+	*x = DeleteSubjectRequest{}
+	mi := &file_SchemaRegistry_proto_msgTypes[12]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *DeleteSubjectRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DeleteSubjectRequest) ProtoMessage() {}
+
+func (x *DeleteSubjectRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_SchemaRegistry_proto_msgTypes[12]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use DeleteSubjectRequest.ProtoReflect.Descriptor instead.
+func (*DeleteSubjectRequest) Descriptor() ([]byte, []int) {
+	return file_SchemaRegistry_proto_rawDescGZIP(), []int{12}
+}
+
+func (x *DeleteSubjectRequest) GetSubject() string {
+	if x != nil {
+		return x.Subject
+	}
+	return ""
+}
+
+func (x *DeleteSubjectRequest) GetPermanent() bool {
+	if x != nil {
+		return x.Permanent
+	}
+	return false
+}
+
+func (x *DeleteSubjectRequest) GetForce() bool {
+	if x != nil {
+		return x.Force
+	}
+	return false
+}
+
+type DeleteSubjectResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Success       bool                   `protobuf:"varint,1,opt,name=success,proto3" json:"success,omitempty"`
+	Message       string                 `protobuf:"bytes,2,opt,name=message,proto3" json:"message,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *DeleteSubjectResponse) Reset() {
+	*x = DeleteSubjectResponse{}
+	mi := &file_SchemaRegistry_proto_msgTypes[13]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *DeleteSubjectResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DeleteSubjectResponse) ProtoMessage() {}
+
+func (x *DeleteSubjectResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_SchemaRegistry_proto_msgTypes[13]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use DeleteSubjectResponse.ProtoReflect.Descriptor instead.
+func (*DeleteSubjectResponse) Descriptor() ([]byte, []int) {
+	return file_SchemaRegistry_proto_rawDescGZIP(), []int{13}
+}
+
+func (x *DeleteSubjectResponse) GetSuccess() bool {
+	if x != nil {
+		return x.Success
+	}
+	return false
+}
+
+func (x *DeleteSubjectResponse) GetMessage() string {
+	if x != nil {
+		return x.Message
+	}
+	return ""
+}
+
 // Request to set compatibility mode
 type SetCompatibilityModeRequest struct {
 	state             protoimpl.MessageState `protogen:"open.v1"`
@@ -812,7 +950,7 @@ type SetCompatibilityModeRequest struct {
 
 func (x *SetCompatibilityModeRequest) Reset() {
 	*x = SetCompatibilityModeRequest{}
-	mi := &file_SchemaRegistry_proto_msgTypes[12]
+	mi := &file_SchemaRegistry_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -824,7 +962,7 @@ func (x *SetCompatibilityModeRequest) String() string {
 func (*SetCompatibilityModeRequest) ProtoMessage() {}
 
 func (x *SetCompatibilityModeRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_SchemaRegistry_proto_msgTypes[12]
+	mi := &file_SchemaRegistry_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -837,7 +975,7 @@ func (x *SetCompatibilityModeRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SetCompatibilityModeRequest.ProtoReflect.Descriptor instead.
 func (*SetCompatibilityModeRequest) Descriptor() ([]byte, []int) {
-	return file_SchemaRegistry_proto_rawDescGZIP(), []int{12}
+	return file_SchemaRegistry_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *SetCompatibilityModeRequest) GetSubject() string {
@@ -865,7 +1003,7 @@ type SetCompatibilityModeResponse struct {
 
 func (x *SetCompatibilityModeResponse) Reset() {
 	*x = SetCompatibilityModeResponse{}
-	mi := &file_SchemaRegistry_proto_msgTypes[13]
+	mi := &file_SchemaRegistry_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -877,7 +1015,7 @@ func (x *SetCompatibilityModeResponse) String() string {
 func (*SetCompatibilityModeResponse) ProtoMessage() {}
 
 func (x *SetCompatibilityModeResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_SchemaRegistry_proto_msgTypes[13]
+	mi := &file_SchemaRegistry_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -890,7 +1028,7 @@ func (x *SetCompatibilityModeResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SetCompatibilityModeResponse.ProtoReflect.Descriptor instead.
 func (*SetCompatibilityModeResponse) Descriptor() ([]byte, []int) {
-	return file_SchemaRegistry_proto_rawDescGZIP(), []int{13}
+	return file_SchemaRegistry_proto_rawDescGZIP(), []int{15}
 }
 
 func (x *SetCompatibilityModeResponse) GetSuccess() bool {
@@ -920,7 +1058,7 @@ type ConfigureTopicSchemaRequest struct {
 
 func (x *ConfigureTopicSchemaRequest) Reset() {
 	*x = ConfigureTopicSchemaRequest{}
-	mi := &file_SchemaRegistry_proto_msgTypes[14]
+	mi := &file_SchemaRegistry_proto_msgTypes[16]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -932,7 +1070,7 @@ func (x *ConfigureTopicSchemaRequest) String() string {
 func (*ConfigureTopicSchemaRequest) ProtoMessage() {}
 
 func (x *ConfigureTopicSchemaRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_SchemaRegistry_proto_msgTypes[14]
+	mi := &file_SchemaRegistry_proto_msgTypes[16]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -945,7 +1083,7 @@ func (x *ConfigureTopicSchemaRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ConfigureTopicSchemaRequest.ProtoReflect.Descriptor instead.
 func (*ConfigureTopicSchemaRequest) Descriptor() ([]byte, []int) {
-	return file_SchemaRegistry_proto_rawDescGZIP(), []int{14}
+	return file_SchemaRegistry_proto_rawDescGZIP(), []int{16}
 }
 
 func (x *ConfigureTopicSchemaRequest) GetTopicName() string {
@@ -986,7 +1124,7 @@ type ConfigureTopicSchemaResponse struct {
 
 func (x *ConfigureTopicSchemaResponse) Reset() {
 	*x = ConfigureTopicSchemaResponse{}
-	mi := &file_SchemaRegistry_proto_msgTypes[15]
+	mi := &file_SchemaRegistry_proto_msgTypes[17]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -998,7 +1136,7 @@ func (x *ConfigureTopicSchemaResponse) String() string {
 func (*ConfigureTopicSchemaResponse) ProtoMessage() {}
 
 func (x *ConfigureTopicSchemaResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_SchemaRegistry_proto_msgTypes[15]
+	mi := &file_SchemaRegistry_proto_msgTypes[17]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1011,7 +1149,7 @@ func (x *ConfigureTopicSchemaResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ConfigureTopicSchemaResponse.ProtoReflect.Descriptor instead.
 func (*ConfigureTopicSchemaResponse) Descriptor() ([]byte, []int) {
-	return file_SchemaRegistry_proto_rawDescGZIP(), []int{15}
+	return file_SchemaRegistry_proto_rawDescGZIP(), []int{17}
 }
 
 func (x *ConfigureTopicSchemaResponse) GetSuccess() bool {
@@ -1040,7 +1178,7 @@ type UpdateTopicValidationPolicyRequest struct {
 
 func (x *UpdateTopicValidationPolicyRequest) Reset() {
 	*x = UpdateTopicValidationPolicyRequest{}
-	mi := &file_SchemaRegistry_proto_msgTypes[16]
+	mi := &file_SchemaRegistry_proto_msgTypes[18]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1052,7 +1190,7 @@ func (x *UpdateTopicValidationPolicyRequest) String() string {
 func (*UpdateTopicValidationPolicyRequest) ProtoMessage() {}
 
 func (x *UpdateTopicValidationPolicyRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_SchemaRegistry_proto_msgTypes[16]
+	mi := &file_SchemaRegistry_proto_msgTypes[18]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1065,7 +1203,7 @@ func (x *UpdateTopicValidationPolicyRequest) ProtoReflect() protoreflect.Message
 
 // Deprecated: Use UpdateTopicValidationPolicyRequest.ProtoReflect.Descriptor instead.
 func (*UpdateTopicValidationPolicyRequest) Descriptor() ([]byte, []int) {
-	return file_SchemaRegistry_proto_rawDescGZIP(), []int{16}
+	return file_SchemaRegistry_proto_rawDescGZIP(), []int{18}
 }
 
 func (x *UpdateTopicValidationPolicyRequest) GetTopicName() string {
@@ -1099,7 +1237,7 @@ type UpdateTopicValidationPolicyResponse struct {
 
 func (x *UpdateTopicValidationPolicyResponse) Reset() {
 	*x = UpdateTopicValidationPolicyResponse{}
-	mi := &file_SchemaRegistry_proto_msgTypes[17]
+	mi := &file_SchemaRegistry_proto_msgTypes[19]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1111,7 +1249,7 @@ func (x *UpdateTopicValidationPolicyResponse) String() string {
 func (*UpdateTopicValidationPolicyResponse) ProtoMessage() {}
 
 func (x *UpdateTopicValidationPolicyResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_SchemaRegistry_proto_msgTypes[17]
+	mi := &file_SchemaRegistry_proto_msgTypes[19]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1124,7 +1262,7 @@ func (x *UpdateTopicValidationPolicyResponse) ProtoReflect() protoreflect.Messag
 
 // Deprecated: Use UpdateTopicValidationPolicyResponse.ProtoReflect.Descriptor instead.
 func (*UpdateTopicValidationPolicyResponse) Descriptor() ([]byte, []int) {
-	return file_SchemaRegistry_proto_rawDescGZIP(), []int{17}
+	return file_SchemaRegistry_proto_rawDescGZIP(), []int{19}
 }
 
 func (x *UpdateTopicValidationPolicyResponse) GetSuccess() bool {
@@ -1151,7 +1289,7 @@ type GetTopicSchemaConfigRequest struct {
 
 func (x *GetTopicSchemaConfigRequest) Reset() {
 	*x = GetTopicSchemaConfigRequest{}
-	mi := &file_SchemaRegistry_proto_msgTypes[18]
+	mi := &file_SchemaRegistry_proto_msgTypes[20]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1163,7 +1301,7 @@ func (x *GetTopicSchemaConfigRequest) String() string {
 func (*GetTopicSchemaConfigRequest) ProtoMessage() {}
 
 func (x *GetTopicSchemaConfigRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_SchemaRegistry_proto_msgTypes[18]
+	mi := &file_SchemaRegistry_proto_msgTypes[20]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1176,7 +1314,7 @@ func (x *GetTopicSchemaConfigRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetTopicSchemaConfigRequest.ProtoReflect.Descriptor instead.
 func (*GetTopicSchemaConfigRequest) Descriptor() ([]byte, []int) {
-	return file_SchemaRegistry_proto_rawDescGZIP(), []int{18}
+	return file_SchemaRegistry_proto_rawDescGZIP(), []int{20}
 }
 
 func (x *GetTopicSchemaConfigRequest) GetTopicName() string {
@@ -1191,14 +1329,14 @@ type GetTopicSchemaConfigResponse struct {
 	SchemaSubject           string                 `protobuf:"bytes,1,opt,name=schema_subject,json=schemaSubject,proto3" json:"schema_subject,omitempty"`                                  // Schema subject assigned to topic
 	ValidationPolicy        string                 `protobuf:"bytes,2,opt,name=validation_policy,json=validationPolicy,proto3" json:"validation_policy,omitempty"`                         // Current validation policy
 	EnablePayloadValidation bool                   `protobuf:"varint,3,opt,name=enable_payload_validation,json=enablePayloadValidation,proto3" json:"enable_payload_validation,omitempty"` // Whether payload validation is enabled
-	SchemaId                uint64                 `protobuf:"varint,4,opt,name=schema_id,json=schemaId,proto3" json:"schema_id,omitempty"`                                                // Cached schema_id for the subject
+	SchemaId                uint64                 `protobuf:"varint,4,opt,name=schema_id,json=schemaId,proto3" json:"schema_id,omitempty"`                                                // Schema ID of the subject (0 when unbound or unregistered)
 	unknownFields           protoimpl.UnknownFields
 	sizeCache               protoimpl.SizeCache
 }
 
 func (x *GetTopicSchemaConfigResponse) Reset() {
 	*x = GetTopicSchemaConfigResponse{}
-	mi := &file_SchemaRegistry_proto_msgTypes[19]
+	mi := &file_SchemaRegistry_proto_msgTypes[21]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1210,7 +1348,7 @@ func (x *GetTopicSchemaConfigResponse) String() string {
 func (*GetTopicSchemaConfigResponse) ProtoMessage() {}
 
 func (x *GetTopicSchemaConfigResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_SchemaRegistry_proto_msgTypes[19]
+	mi := &file_SchemaRegistry_proto_msgTypes[21]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1223,7 +1361,7 @@ func (x *GetTopicSchemaConfigResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetTopicSchemaConfigResponse.ProtoReflect.Descriptor instead.
 func (*GetTopicSchemaConfigResponse) Descriptor() ([]byte, []int) {
-	return file_SchemaRegistry_proto_rawDescGZIP(), []int{19}
+	return file_SchemaRegistry_proto_rawDescGZIP(), []int{21}
 }
 
 func (x *GetTopicSchemaConfigResponse) GetSchemaSubject() string {
@@ -1262,7 +1400,7 @@ type ListSubjectsRequest struct {
 
 func (x *ListSubjectsRequest) Reset() {
 	*x = ListSubjectsRequest{}
-	mi := &file_SchemaRegistry_proto_msgTypes[20]
+	mi := &file_SchemaRegistry_proto_msgTypes[22]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1274,7 +1412,7 @@ func (x *ListSubjectsRequest) String() string {
 func (*ListSubjectsRequest) ProtoMessage() {}
 
 func (x *ListSubjectsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_SchemaRegistry_proto_msgTypes[20]
+	mi := &file_SchemaRegistry_proto_msgTypes[22]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1287,16 +1425,16 @@ func (x *ListSubjectsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListSubjectsRequest.ProtoReflect.Descriptor instead.
 func (*ListSubjectsRequest) Descriptor() ([]byte, []int) {
-	return file_SchemaRegistry_proto_rawDescGZIP(), []int{20}
+	return file_SchemaRegistry_proto_rawDescGZIP(), []int{22}
 }
 
 type SubjectSummary struct {
 	state             protoimpl.MessageState `protogen:"open.v1"`
 	Subject           string                 `protobuf:"bytes,1,opt,name=subject,proto3" json:"subject,omitempty"`
-	SchemaType        string                 `protobuf:"bytes,2,opt,name=schema_type,json=schemaType,proto3" json:"schema_type,omitempty"` // "avro", "json_schema", "protobuf", "bytes", "string", "number"
+	SchemaType        string                 `protobuf:"bytes,2,opt,name=schema_type,json=schemaType,proto3" json:"schema_type,omitempty"` // "json_schema", "avro", "string", "number", "bytes"
 	LatestVersion     uint32                 `protobuf:"varint,3,opt,name=latest_version,json=latestVersion,proto3" json:"latest_version,omitempty"`
-	CompatibilityMode string                 `protobuf:"bytes,4,opt,name=compatibility_mode,json=compatibilityMode,proto3" json:"compatibility_mode,omitempty"` // "NONE", "BACKWARD", "FORWARD", "FULL"
-	SchemaId          uint64                 `protobuf:"varint,5,opt,name=schema_id,json=schemaId,proto3" json:"schema_id,omitempty"`                           // Latest schema ID
+	CompatibilityMode string                 `protobuf:"bytes,4,opt,name=compatibility_mode,json=compatibilityMode,proto3" json:"compatibility_mode,omitempty"` // "none", "backward", "forward", "full"
+	SchemaId          uint64                 `protobuf:"varint,5,opt,name=schema_id,json=schemaId,proto3" json:"schema_id,omitempty"`                           // Schema ID of the subject
 	Tags              []string               `protobuf:"bytes,6,rep,name=tags,proto3" json:"tags,omitempty"`
 	unknownFields     protoimpl.UnknownFields
 	sizeCache         protoimpl.SizeCache
@@ -1304,7 +1442,7 @@ type SubjectSummary struct {
 
 func (x *SubjectSummary) Reset() {
 	*x = SubjectSummary{}
-	mi := &file_SchemaRegistry_proto_msgTypes[21]
+	mi := &file_SchemaRegistry_proto_msgTypes[23]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1316,7 +1454,7 @@ func (x *SubjectSummary) String() string {
 func (*SubjectSummary) ProtoMessage() {}
 
 func (x *SubjectSummary) ProtoReflect() protoreflect.Message {
-	mi := &file_SchemaRegistry_proto_msgTypes[21]
+	mi := &file_SchemaRegistry_proto_msgTypes[23]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1329,7 +1467,7 @@ func (x *SubjectSummary) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SubjectSummary.ProtoReflect.Descriptor instead.
 func (*SubjectSummary) Descriptor() ([]byte, []int) {
-	return file_SchemaRegistry_proto_rawDescGZIP(), []int{21}
+	return file_SchemaRegistry_proto_rawDescGZIP(), []int{23}
 }
 
 func (x *SubjectSummary) GetSubject() string {
@@ -1383,7 +1521,7 @@ type ListSubjectsResponse struct {
 
 func (x *ListSubjectsResponse) Reset() {
 	*x = ListSubjectsResponse{}
-	mi := &file_SchemaRegistry_proto_msgTypes[22]
+	mi := &file_SchemaRegistry_proto_msgTypes[24]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1395,7 +1533,7 @@ func (x *ListSubjectsResponse) String() string {
 func (*ListSubjectsResponse) ProtoMessage() {}
 
 func (x *ListSubjectsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_SchemaRegistry_proto_msgTypes[22]
+	mi := &file_SchemaRegistry_proto_msgTypes[24]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1408,7 +1546,7 @@ func (x *ListSubjectsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListSubjectsResponse.ProtoReflect.Descriptor instead.
 func (*ListSubjectsResponse) Descriptor() ([]byte, []int) {
-	return file_SchemaRegistry_proto_rawDescGZIP(), []int{22}
+	return file_SchemaRegistry_proto_rawDescGZIP(), []int{24}
 }
 
 func (x *ListSubjectsResponse) GetSubjects() []*SubjectSummary {
@@ -1436,12 +1574,15 @@ const file_SchemaRegistry_proto_rawDesc = "" +
 	"\tschema_id\x18\x01 \x01(\x04R\bschemaId\x12\x18\n" +
 	"\aversion\x18\x02 \x01(\rR\aversion\x12$\n" +
 	"\x0eis_new_version\x18\x03 \x01(\bR\fisNewVersion\x12 \n" +
-	"\vfingerprint\x18\x04 \x01(\tR\vfingerprint\"Z\n" +
+	"\vfingerprint\x18\x04 \x01(\tR\vfingerprint\"\x85\x01\n" +
 	"\x10GetSchemaRequest\x12\x1b\n" +
 	"\tschema_id\x18\x01 \x01(\x04R\bschemaId\x12\x1d\n" +
-	"\aversion\x18\x02 \x01(\rH\x00R\aversion\x88\x01\x01B\n" +
+	"\aversion\x18\x02 \x01(\rH\x00R\aversion\x88\x01\x01\x12\x1d\n" +
+	"\asubject\x18\x03 \x01(\tH\x01R\asubject\x88\x01\x01B\n" +
 	"\n" +
-	"\b_version\"\xf7\x02\n" +
+	"\b_versionB\n" +
+	"\n" +
+	"\b_subject\"\xf7\x02\n" +
 	"\x11GetSchemaResponse\x12\x1b\n" +
 	"\tschema_id\x18\x01 \x01(\x04R\bschemaId\x12\x18\n" +
 	"\aversion\x18\x02 \x01(\rR\aversion\x12\x18\n" +
@@ -1482,11 +1623,20 @@ const file_SchemaRegistry_proto_rawDesc = "" +
 	"\x13_compatibility_mode\"Y\n" +
 	"\x1aCheckCompatibilityResponse\x12#\n" +
 	"\ris_compatible\x18\x01 \x01(\bR\fisCompatible\x12\x16\n" +
-	"\x06errors\x18\x02 \x03(\tR\x06errors\"P\n" +
+	"\x06errors\x18\x02 \x03(\tR\x06errors\"\x84\x01\n" +
 	"\x1aDeleteSchemaVersionRequest\x12\x18\n" +
 	"\asubject\x18\x01 \x01(\tR\asubject\x12\x18\n" +
-	"\aversion\x18\x02 \x01(\rR\aversion\"Q\n" +
+	"\aversion\x18\x02 \x01(\rR\aversion\x12\x1c\n" +
+	"\tpermanent\x18\x03 \x01(\bR\tpermanent\x12\x14\n" +
+	"\x05force\x18\x04 \x01(\bR\x05force\"Q\n" +
 	"\x1bDeleteSchemaVersionResponse\x12\x18\n" +
+	"\asuccess\x18\x01 \x01(\bR\asuccess\x12\x18\n" +
+	"\amessage\x18\x02 \x01(\tR\amessage\"d\n" +
+	"\x14DeleteSubjectRequest\x12\x18\n" +
+	"\asubject\x18\x01 \x01(\tR\asubject\x12\x1c\n" +
+	"\tpermanent\x18\x02 \x01(\bR\tpermanent\x12\x14\n" +
+	"\x05force\x18\x03 \x01(\bR\x05force\"K\n" +
+	"\x15DeleteSubjectResponse\x12\x18\n" +
 	"\asuccess\x18\x01 \x01(\bR\asuccess\x12\x18\n" +
 	"\amessage\x18\x02 \x01(\tR\amessage\"f\n" +
 	"\x1bSetCompatibilityModeRequest\x12\x18\n" +
@@ -1530,14 +1680,15 @@ const file_SchemaRegistry_proto_rawDesc = "" +
 	"\tschema_id\x18\x05 \x01(\x04R\bschemaId\x12\x12\n" +
 	"\x04tags\x18\x06 \x03(\tR\x04tags\"Q\n" +
 	"\x14ListSubjectsResponse\x129\n" +
-	"\bsubjects\x18\x01 \x03(\v2\x1d.danube_schema.SubjectSummaryR\bsubjects2\x80\t\n" +
+	"\bsubjects\x18\x01 \x03(\v2\x1d.danube_schema.SubjectSummaryR\bsubjects2\xdc\t\n" +
 	"\x0eSchemaRegistry\x12]\n" +
 	"\x0eRegisterSchema\x12$.danube_schema.RegisterSchemaRequest\x1a%.danube_schema.RegisterSchemaResponse\x12N\n" +
 	"\tGetSchema\x12\x1f.danube_schema.GetSchemaRequest\x1a .danube_schema.GetSchemaResponse\x12Z\n" +
 	"\x0fGetLatestSchema\x12%.danube_schema.GetLatestSchemaRequest\x1a .danube_schema.GetSchemaResponse\x12W\n" +
 	"\fListVersions\x12\".danube_schema.ListVersionsRequest\x1a#.danube_schema.ListVersionsResponse\x12i\n" +
 	"\x12CheckCompatibility\x12(.danube_schema.CheckCompatibilityRequest\x1a).danube_schema.CheckCompatibilityResponse\x12l\n" +
-	"\x13DeleteSchemaVersion\x12).danube_schema.DeleteSchemaVersionRequest\x1a*.danube_schema.DeleteSchemaVersionResponse\x12o\n" +
+	"\x13DeleteSchemaVersion\x12).danube_schema.DeleteSchemaVersionRequest\x1a*.danube_schema.DeleteSchemaVersionResponse\x12Z\n" +
+	"\rDeleteSubject\x12#.danube_schema.DeleteSubjectRequest\x1a$.danube_schema.DeleteSubjectResponse\x12o\n" +
 	"\x14SetCompatibilityMode\x12*.danube_schema.SetCompatibilityModeRequest\x1a+.danube_schema.SetCompatibilityModeResponse\x12o\n" +
 	"\x14ConfigureTopicSchema\x12*.danube_schema.ConfigureTopicSchemaRequest\x1a+.danube_schema.ConfigureTopicSchemaResponse\x12\x84\x01\n" +
 	"\x1bUpdateTopicValidationPolicy\x121.danube_schema.UpdateTopicValidationPolicyRequest\x1a2.danube_schema.UpdateTopicValidationPolicyResponse\x12o\n" +
@@ -1556,7 +1707,7 @@ func file_SchemaRegistry_proto_rawDescGZIP() []byte {
 	return file_SchemaRegistry_proto_rawDescData
 }
 
-var file_SchemaRegistry_proto_msgTypes = make([]protoimpl.MessageInfo, 23)
+var file_SchemaRegistry_proto_msgTypes = make([]protoimpl.MessageInfo, 25)
 var file_SchemaRegistry_proto_goTypes = []any{
 	(*RegisterSchemaRequest)(nil),               // 0: danube_schema.RegisterSchemaRequest
 	(*RegisterSchemaResponse)(nil),              // 1: danube_schema.RegisterSchemaResponse
@@ -1570,45 +1721,49 @@ var file_SchemaRegistry_proto_goTypes = []any{
 	(*CheckCompatibilityResponse)(nil),          // 9: danube_schema.CheckCompatibilityResponse
 	(*DeleteSchemaVersionRequest)(nil),          // 10: danube_schema.DeleteSchemaVersionRequest
 	(*DeleteSchemaVersionResponse)(nil),         // 11: danube_schema.DeleteSchemaVersionResponse
-	(*SetCompatibilityModeRequest)(nil),         // 12: danube_schema.SetCompatibilityModeRequest
-	(*SetCompatibilityModeResponse)(nil),        // 13: danube_schema.SetCompatibilityModeResponse
-	(*ConfigureTopicSchemaRequest)(nil),         // 14: danube_schema.ConfigureTopicSchemaRequest
-	(*ConfigureTopicSchemaResponse)(nil),        // 15: danube_schema.ConfigureTopicSchemaResponse
-	(*UpdateTopicValidationPolicyRequest)(nil),  // 16: danube_schema.UpdateTopicValidationPolicyRequest
-	(*UpdateTopicValidationPolicyResponse)(nil), // 17: danube_schema.UpdateTopicValidationPolicyResponse
-	(*GetTopicSchemaConfigRequest)(nil),         // 18: danube_schema.GetTopicSchemaConfigRequest
-	(*GetTopicSchemaConfigResponse)(nil),        // 19: danube_schema.GetTopicSchemaConfigResponse
-	(*ListSubjectsRequest)(nil),                 // 20: danube_schema.ListSubjectsRequest
-	(*SubjectSummary)(nil),                      // 21: danube_schema.SubjectSummary
-	(*ListSubjectsResponse)(nil),                // 22: danube_schema.ListSubjectsResponse
+	(*DeleteSubjectRequest)(nil),                // 12: danube_schema.DeleteSubjectRequest
+	(*DeleteSubjectResponse)(nil),               // 13: danube_schema.DeleteSubjectResponse
+	(*SetCompatibilityModeRequest)(nil),         // 14: danube_schema.SetCompatibilityModeRequest
+	(*SetCompatibilityModeResponse)(nil),        // 15: danube_schema.SetCompatibilityModeResponse
+	(*ConfigureTopicSchemaRequest)(nil),         // 16: danube_schema.ConfigureTopicSchemaRequest
+	(*ConfigureTopicSchemaResponse)(nil),        // 17: danube_schema.ConfigureTopicSchemaResponse
+	(*UpdateTopicValidationPolicyRequest)(nil),  // 18: danube_schema.UpdateTopicValidationPolicyRequest
+	(*UpdateTopicValidationPolicyResponse)(nil), // 19: danube_schema.UpdateTopicValidationPolicyResponse
+	(*GetTopicSchemaConfigRequest)(nil),         // 20: danube_schema.GetTopicSchemaConfigRequest
+	(*GetTopicSchemaConfigResponse)(nil),        // 21: danube_schema.GetTopicSchemaConfigResponse
+	(*ListSubjectsRequest)(nil),                 // 22: danube_schema.ListSubjectsRequest
+	(*SubjectSummary)(nil),                      // 23: danube_schema.SubjectSummary
+	(*ListSubjectsResponse)(nil),                // 24: danube_schema.ListSubjectsResponse
 }
 var file_SchemaRegistry_proto_depIdxs = []int32{
 	7,  // 0: danube_schema.ListVersionsResponse.versions:type_name -> danube_schema.SchemaVersionInfo
-	21, // 1: danube_schema.ListSubjectsResponse.subjects:type_name -> danube_schema.SubjectSummary
+	23, // 1: danube_schema.ListSubjectsResponse.subjects:type_name -> danube_schema.SubjectSummary
 	0,  // 2: danube_schema.SchemaRegistry.RegisterSchema:input_type -> danube_schema.RegisterSchemaRequest
 	2,  // 3: danube_schema.SchemaRegistry.GetSchema:input_type -> danube_schema.GetSchemaRequest
 	4,  // 4: danube_schema.SchemaRegistry.GetLatestSchema:input_type -> danube_schema.GetLatestSchemaRequest
 	5,  // 5: danube_schema.SchemaRegistry.ListVersions:input_type -> danube_schema.ListVersionsRequest
 	8,  // 6: danube_schema.SchemaRegistry.CheckCompatibility:input_type -> danube_schema.CheckCompatibilityRequest
 	10, // 7: danube_schema.SchemaRegistry.DeleteSchemaVersion:input_type -> danube_schema.DeleteSchemaVersionRequest
-	12, // 8: danube_schema.SchemaRegistry.SetCompatibilityMode:input_type -> danube_schema.SetCompatibilityModeRequest
-	14, // 9: danube_schema.SchemaRegistry.ConfigureTopicSchema:input_type -> danube_schema.ConfigureTopicSchemaRequest
-	16, // 10: danube_schema.SchemaRegistry.UpdateTopicValidationPolicy:input_type -> danube_schema.UpdateTopicValidationPolicyRequest
-	18, // 11: danube_schema.SchemaRegistry.GetTopicSchemaConfig:input_type -> danube_schema.GetTopicSchemaConfigRequest
-	20, // 12: danube_schema.SchemaRegistry.ListSubjects:input_type -> danube_schema.ListSubjectsRequest
-	1,  // 13: danube_schema.SchemaRegistry.RegisterSchema:output_type -> danube_schema.RegisterSchemaResponse
-	3,  // 14: danube_schema.SchemaRegistry.GetSchema:output_type -> danube_schema.GetSchemaResponse
-	3,  // 15: danube_schema.SchemaRegistry.GetLatestSchema:output_type -> danube_schema.GetSchemaResponse
-	6,  // 16: danube_schema.SchemaRegistry.ListVersions:output_type -> danube_schema.ListVersionsResponse
-	9,  // 17: danube_schema.SchemaRegistry.CheckCompatibility:output_type -> danube_schema.CheckCompatibilityResponse
-	11, // 18: danube_schema.SchemaRegistry.DeleteSchemaVersion:output_type -> danube_schema.DeleteSchemaVersionResponse
-	13, // 19: danube_schema.SchemaRegistry.SetCompatibilityMode:output_type -> danube_schema.SetCompatibilityModeResponse
-	15, // 20: danube_schema.SchemaRegistry.ConfigureTopicSchema:output_type -> danube_schema.ConfigureTopicSchemaResponse
-	17, // 21: danube_schema.SchemaRegistry.UpdateTopicValidationPolicy:output_type -> danube_schema.UpdateTopicValidationPolicyResponse
-	19, // 22: danube_schema.SchemaRegistry.GetTopicSchemaConfig:output_type -> danube_schema.GetTopicSchemaConfigResponse
-	22, // 23: danube_schema.SchemaRegistry.ListSubjects:output_type -> danube_schema.ListSubjectsResponse
-	13, // [13:24] is the sub-list for method output_type
-	2,  // [2:13] is the sub-list for method input_type
+	12, // 8: danube_schema.SchemaRegistry.DeleteSubject:input_type -> danube_schema.DeleteSubjectRequest
+	14, // 9: danube_schema.SchemaRegistry.SetCompatibilityMode:input_type -> danube_schema.SetCompatibilityModeRequest
+	16, // 10: danube_schema.SchemaRegistry.ConfigureTopicSchema:input_type -> danube_schema.ConfigureTopicSchemaRequest
+	18, // 11: danube_schema.SchemaRegistry.UpdateTopicValidationPolicy:input_type -> danube_schema.UpdateTopicValidationPolicyRequest
+	20, // 12: danube_schema.SchemaRegistry.GetTopicSchemaConfig:input_type -> danube_schema.GetTopicSchemaConfigRequest
+	22, // 13: danube_schema.SchemaRegistry.ListSubjects:input_type -> danube_schema.ListSubjectsRequest
+	1,  // 14: danube_schema.SchemaRegistry.RegisterSchema:output_type -> danube_schema.RegisterSchemaResponse
+	3,  // 15: danube_schema.SchemaRegistry.GetSchema:output_type -> danube_schema.GetSchemaResponse
+	3,  // 16: danube_schema.SchemaRegistry.GetLatestSchema:output_type -> danube_schema.GetSchemaResponse
+	6,  // 17: danube_schema.SchemaRegistry.ListVersions:output_type -> danube_schema.ListVersionsResponse
+	9,  // 18: danube_schema.SchemaRegistry.CheckCompatibility:output_type -> danube_schema.CheckCompatibilityResponse
+	11, // 19: danube_schema.SchemaRegistry.DeleteSchemaVersion:output_type -> danube_schema.DeleteSchemaVersionResponse
+	13, // 20: danube_schema.SchemaRegistry.DeleteSubject:output_type -> danube_schema.DeleteSubjectResponse
+	15, // 21: danube_schema.SchemaRegistry.SetCompatibilityMode:output_type -> danube_schema.SetCompatibilityModeResponse
+	17, // 22: danube_schema.SchemaRegistry.ConfigureTopicSchema:output_type -> danube_schema.ConfigureTopicSchemaResponse
+	19, // 23: danube_schema.SchemaRegistry.UpdateTopicValidationPolicy:output_type -> danube_schema.UpdateTopicValidationPolicyResponse
+	21, // 24: danube_schema.SchemaRegistry.GetTopicSchemaConfig:output_type -> danube_schema.GetTopicSchemaConfigResponse
+	24, // 25: danube_schema.SchemaRegistry.ListSubjects:output_type -> danube_schema.ListSubjectsResponse
+	14, // [14:26] is the sub-list for method output_type
+	2,  // [2:14] is the sub-list for method input_type
 	2,  // [2:2] is the sub-list for extension type_name
 	2,  // [2:2] is the sub-list for extension extendee
 	0,  // [0:2] is the sub-list for field type_name
@@ -1627,7 +1782,7 @@ func file_SchemaRegistry_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_SchemaRegistry_proto_rawDesc), len(file_SchemaRegistry_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   23,
+			NumMessages:   25,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

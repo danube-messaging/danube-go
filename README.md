@@ -61,7 +61,16 @@ producer, err := client.NewProducer().
     Build()
 
 subjects, err := client.Schema().ListSubjects(ctx)
+
+// Any version of a subject, soft-deleted ones included
+info, err := client.Schema().GetSubjectVersion(ctx, "user-events-value", 1)
+
+// Soft delete (old messages stay decodable); DeleteVersion and DeleteSubject
+// take permanent and force flags
+_, err = client.Schema().DeleteSchemaVersion(ctx, "user-events-value", 1)
 ```
+
+Schema types are `json_schema`, `avro`, `string`, `number` and `bytes`; only JSON Schema and Avro take schema data. Avro payloads are raw Avro datums: the message carries the schema id and version. A schema error (unknown subject or version, version 0) fails `Create` before the producer is registered and matches `errors.Is(err, danube.ErrSchema)`.
 
 ## Consumer
 

@@ -120,6 +120,17 @@ func (p *topicProducer) create(ctx context.Context) (uint64, error) {
 func (p *topicProducer) tryCreate(ctx context.Context) (uint64, error) {
 	p.cancelHealthCheck()
 
+	// Resolve the schema first: an unknown subject or version fails here,
+	// before a producer is registered on the broker.
+	if p.schemaRef != nil {
+		schemaID, schemaVersion, err := p.resolveSchemaMetadata(ctx, p.schemaRef)
+		if err != nil {
+			return 0, err
+		}
+		p.schemaID = &schemaID
+		p.schemaVersion = &schemaVersion
+	}
+
 	if err := p.connect(); err != nil {
 		return 0, err
 	}
@@ -162,15 +173,6 @@ func (p *topicProducer) tryCreate(ctx context.Context) (uint64, error) {
 		p.stopSignal,
 	); err == nil {
 		p.setHealthCheckCancel(cancel)
-	}
-
-	if p.schemaRef != nil {
-		schemaID, schemaVersion, err := p.resolveSchemaMetadata(ctx, p.schemaRef)
-		if err != nil {
-			return 0, err
-		}
-		p.schemaID = &schemaID
-		p.schemaVersion = &schemaVersion
 	}
 
 	return p.producerID, nil
@@ -242,7 +244,12 @@ func (p *topicProducer) resolveSchemaMetadata(ctx context.Context, schemaRef *pr
 	client := p.client.Schema()
 
 	if schemaRef == nil {
-		return 0, 0, fmt.Errorf("schema reference is nil")
+		return 0, 0, schemaError("schema reference is nil")
+	}
+
+	// Versions start at 1: a zero version is a caller bug, caught before any RPC.
+	if zeroVersionRef(schemaRef) {
+		return 0, 0, schemaError("schema version 0 is not valid for subject '%s'; versions start at 1", schemaRef.GetSubject())
 	}
 
 	switch ref := schemaRef.GetVersionRef().(type) {
@@ -252,7 +259,7 @@ func (p *topicProducer) resolveSchemaMetadata(ctx context.Context, schemaRef *pr
 			return 0, 0, err
 		}
 		if ref.PinnedVersion > latest.Version {
-			return 0, 0, fmt.Errorf("pinned version %d does not exist for subject %s", ref.PinnedVersion, schemaRef.GetSubject())
+			return 0, 0, schemaError("pinned version %d does not exist for subject '%s'; latest version is %d", ref.PinnedVersion, schemaRef.GetSubject(), latest.Version)
 		}
 		if ref.PinnedVersion == latest.Version {
 			return latest.SchemaID, latest.Version, nil
@@ -269,7 +276,7 @@ func (p *topicProducer) resolveSchemaMetadata(ctx context.Context, schemaRef *pr
 			return 0, 0, err
 		}
 		if latest.Version < ref.MinVersion {
-			return 0, 0, fmt.Errorf("latest version %d does not meet minimum %d for subject %s", latest.Version, ref.MinVersion, schemaRef.GetSubject())
+			return 0, 0, schemaError("latest version %d does not meet minimum version requirement %d for subject '%s'", latest.Version, ref.MinVersion, schemaRef.GetSubject())
 		}
 		return latest.SchemaID, latest.Version, nil
 	case *proto.SchemaReference_UseLatest:
@@ -284,5 +291,17 @@ func (p *topicProducer) resolveSchemaMetadata(ctx context.Context, schemaRef *pr
 			return 0, 0, err
 		}
 		return latest.SchemaID, latest.Version, nil
+	}
+}
+
+// zeroVersionRef reports whether a schema reference pins or requires version 0.
+func zeroVersionRef(ref *proto.SchemaReference) bool {
+	switch v := ref.GetVersionRef().(type) {
+	case *proto.SchemaReference_PinnedVersion:
+		return v.PinnedVersion == 0
+	case *proto.SchemaReference_MinVersion:
+		return v.MinVersion == 0
+	default:
+		return false
 	}
 }

@@ -2,7 +2,6 @@ package danube
 
 import (
 	"context"
-	"fmt"
 
 	"github.com/danube-messaging/danube-go/proto"
 )
@@ -51,6 +50,19 @@ func (c *SchemaRegistryClient) GetSchemaVersion(ctx context.Context, schemaID ui
 		return SchemaInfo{}, err
 	}
 	resp, err := client.GetSchema(ctxWithAuth, &proto.GetSchemaRequest{SchemaId: schemaID, Version: version})
+	if err != nil {
+		return SchemaInfo{}, err
+	}
+	return schemaInfoFromProto(resp), nil
+}
+
+// GetSubjectVersion fetches a specific version of a subject (soft-deleted versions included).
+func (c *SchemaRegistryClient) GetSubjectVersion(ctx context.Context, subject string, version uint32) (SchemaInfo, error) {
+	ctxWithAuth, client, err := c.prepare(ctx, c.uri)
+	if err != nil {
+		return SchemaInfo{}, err
+	}
+	resp, err := client.GetSchema(ctxWithAuth, &proto.GetSchemaRequest{Version: &version, Subject: &subject})
 	if err != nil {
 		return SchemaInfo{}, err
 	}
@@ -128,23 +140,46 @@ func (c *SchemaRegistryClient) SetCompatibilityMode(ctx context.Context, subject
 	return resp, nil
 }
 
-// DeleteSchemaVersion removes a specific schema version.
+// DeleteSchemaVersion soft-deletes a schema version: it is hidden from listings and
+// from "latest", and messages already written with it stay decodable. Use
+// DeleteVersion for a permanent delete.
 func (c *SchemaRegistryClient) DeleteSchemaVersion(ctx context.Context, subject string, version uint32) (*proto.DeleteSchemaVersionResponse, error) {
+	return c.DeleteVersion(ctx, subject, version, false, false)
+}
+
+// DeleteVersion deletes one version of a subject. A soft delete (permanent=false)
+// hides the version; a permanent delete removes its body. force allows a permanent
+// delete of the last version while topics or edges use the subject.
+func (c *SchemaRegistryClient) DeleteVersion(ctx context.Context, subject string, version uint32, permanent, force bool) (*proto.DeleteSchemaVersionResponse, error) {
 	ctxWithAuth, client, err := c.prepare(ctx, c.uri)
 	if err != nil {
 		return nil, err
 	}
-	resp, err := client.DeleteSchemaVersion(ctxWithAuth, &proto.DeleteSchemaVersionRequest{
-		Subject: subject,
-		Version: version,
+	return client.DeleteSchemaVersion(ctxWithAuth, &proto.DeleteSchemaVersionRequest{
+		Subject:   subject,
+		Version:   version,
+		Permanent: permanent,
+		Force:     force,
 	})
+}
+
+// DeleteSubject deletes every version of a subject (see DeleteVersion). A permanent
+// delete also removes the subject's schema id, and is refused while topics or edges
+// use the subject unless force is set.
+func (c *SchemaRegistryClient) DeleteSubject(ctx context.Context, subject string, permanent, force bool) (*proto.DeleteSubjectResponse, error) {
+	ctxWithAuth, client, err := c.prepare(ctx, c.uri)
 	if err != nil {
 		return nil, err
 	}
-	return resp, nil
+	return client.DeleteSubject(ctxWithAuth, &proto.DeleteSubjectRequest{
+		Subject:   subject,
+		Permanent: permanent,
+		Force:     force,
+	})
 }
 
-// ConfigureTopicSchema assigns a schema subject and validation policy to a topic (admin-only).
+// ConfigureTopicSchema assigns a schema subject and validation policy (none, warn or
+// enforce) to a topic (admin-only).
 func (c *SchemaRegistryClient) ConfigureTopicSchema(ctx context.Context, topicName, schemaSubject, validationPolicy string, enablePayloadValidation bool) (*proto.ConfigureTopicSchemaResponse, error) {
 	ctxWithAuth, client, err := c.prepare(ctx, c.uri)
 	if err != nil {
@@ -192,7 +227,7 @@ func (c *SchemaRegistryClient) GetTopicSchemaConfig(ctx context.Context, topicNa
 	return resp, nil
 }
 
-// ListSubjects lists all registered schema subjects in the registry.
+// ListSubjects lists subjects that have at least one active version.
 func (c *SchemaRegistryClient) ListSubjects(ctx context.Context) ([]*proto.SubjectSummary, error) {
 	ctxWithAuth, client, err := c.prepare(ctx, c.uri)
 	if err != nil {
@@ -222,7 +257,8 @@ func (b *SchemaRegistrationBuilder) WithType(schemaType SchemaType) *SchemaRegis
 	return b
 }
 
-// WithSchemaData sets the schema definition payload.
+// WithSchemaData sets the schema text (JSON Schema or Avro JSON). Not used for
+// string, number and bytes.
 func (b *SchemaRegistrationBuilder) WithSchemaData(data []byte) *SchemaRegistrationBuilder {
 	b.schemaData = data
 	return b
@@ -249,10 +285,13 @@ func (b *SchemaRegistrationBuilder) WithTags(tags []string) *SchemaRegistrationB
 // Execute registers the schema and returns the schema ID.
 func (b *SchemaRegistrationBuilder) Execute(ctx context.Context) (uint64, error) {
 	if b.schemaType == nil {
-		return 0, fmt.Errorf("schema type is required")
+		return 0, schemaError("schema type is required")
 	}
-	if len(b.schemaData) == 0 {
-		return 0, fmt.Errorf("schema data is required")
+	if b.schemaType.HasDefinition() && len(b.schemaData) == 0 {
+		return 0, schemaError("a %s schema needs schema data", b.schemaType.AsString())
+	}
+	if !b.schemaType.HasDefinition() && len(b.schemaData) > 0 {
+		return 0, schemaError("a %s schema takes no schema data", b.schemaType.AsString())
 	}
 	createdBy := b.createdBy
 	if createdBy == "" {
